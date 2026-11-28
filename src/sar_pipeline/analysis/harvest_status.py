@@ -1,0 +1,1245 @@
+"""Standing or harvested, on a reference day, for every polygon of a buyer's rice layer.
+
+Why this module exists
+----------------------
+A buyer holds a layer of rice polygons (EPSG:4326, single-part, attribute ``predicted`` = 7) that were standing rice
+at the start of October. For a reference day in mid-November they want each polygon labelled STANDING or HARVESTED.
+Their polygons are DISSOLVED groups of fields: one polygon can hold several real fields, and some of those fields may
+be cut while their neighbours still stand. Deciding per pixel is too noisy, deciding per whole polygon hides the
+mixed ones. So (project owner's decisions, kept as they are):
+
+1. A buyer polygon is divided into PARTS along the real field boundaries (a separate field layer per area). What is
+   left between fields is attached to the neighbouring part with the longest shared boundary, so the parts tile the
+   polygon exactly. Without a field layer the polygon is one part.
+2. Each part is labelled as one unit from the median NDVI of its interior pixels on clear dates, with the project's
+   ground-checked field rule :func:`sar_pipeline.analysis.crop_stage.field_status` (used as it is, never re-tuned).
+   Radar is not used.
+3. Where all parts of a polygon agree, the polygon is written back with its EXACT original geometry object. Where they
+   differ, it is cut into one polygon per label (same-label neighbours merged again, single-part pieces).
+4. Output codes are the official Harvest Monitoring codes: 175 = standing ("Remaining Rice"), 82 = harvested.
+5. Image zones (owner, 28 Nov 2026): in some areas the field layer holds each large polygon as ONE field, yet part
+   of it may be cut. Every part larger than ZONE_MIN_PART_ACRES is therefore examined: each pixel gets a provisional
+   label from the same rule on its 3x3-smoothed NDVI series (only the part's own clear pixels), 4-connected groups of
+   equal label become zones, zones under ZONE_MIN_ACRES are absorbed by their neighbour, and a part left with two or
+   more zones is replaced by them. Each zone is then labelled like any other part, from its own median curve, so
+   the provisional pixel map only draws outlines. ``--no-zones`` switches this off.
+6. A buyer polygon that is a single part has nobody to inherit a label from, so it is judged on whatever pixels it
+   has (at least one); parts with siblings need MIN_PART_PIXELS pixels, else they inherit.
+
+Inputs (paths come from a small local JSON file, default ``secrets/harvest_status_local.json``, never from this file,
+because they contain private names)::
+
+    {
+      "buyer_polygons": "<path to the buyer's polygon layer>",
+      "polygon_aoi":    "<parquet: index = row number in that layer, column 'internal' = area id>",
+      "images":         "data/s2_dates_masks",                       (optional, this is the default)
+      "fields_root":    "processed/_batch/s2_2026/rice_map_2026-10-05_qc",   (optional, default)
+      "field_layers":   {"<area id>": "<explicit field layer path>"}  (optional overrides)
+    }
+
+Per-date Sentinel-2 images: ``<images>/aoi<ID>/aoi<ID>_<YYYY-MM>_S2_<YYYY-MM-DD>.tif`` with band descriptions B4, B8
+and ``clear`` (cloud score x 100; >= 60 = clear); reflectance x 10000, 0 = no data.
+
+Outputs (``processed/_batch/s2_2026/harvest_status/aoi<ID>/``):
+
+* ``aoi<ID>_harvest_status.gpkg`` - delivery layer, EPSG:4326, columns ``src_row``, ``predicted``, ``status``,
+  ``area_ac``, ``img_date``, ``review``;
+* ``aoi<ID>_parts.parquet`` - one row per part (what a reviewer reads): buyer row, field id, pixels, the NDVI views,
+  rule status, final label, ``drop_share``, review, geometry (EPSG:32646);
+* ``aoi<ID>_parts.gpkg`` - the same parts as polygons (EPSG:4326) with the median NDVI of the area's last 8 clear
+  dates as columns ``n_MMDD``, for a reviewer clicking parts in QGIS;
+* ``aoi<ID>_summary.json`` - counts, acres, reference day, zones, geometry checks, timing.
+
+Run (from the repository root)::
+
+    python -m sar_pipeline.analysis.harvest_status run --aois 1246 --ref-day 2026-11-15
+    python -m sar_pipeline.analysis.harvest_status run --aois all            # every area, process pool
+    python -m sar_pipeline.analysis.harvest_status merge
+    python -m sar_pipeline.analysis.harvest_status run --aois 1246 --no-zones --out <other output root>
+    python -m sar_pipeline.analysis.harvest_status check --aoi 1246 --truth <accepted field layer .gpkg> \
+        [--hand-set <field ids>] [--baseline <output root of another run>]
+    python -m sar_pipeline.analysis.harvest_status pieces --aoi 1233 --dates 2026-11-14 2026-11-22 --min-acres 5
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import re
+import time
+import traceback
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .crop_stage import CUT_SHARE, LAST_VIEWS, MIN_CLEAR_SHARE, field_status, load_fields  # noqa: F401 (LAST_VIEWS doc)
+
+# ----------------------------------------------------------------------------------------------- constants
+#: Official Harvest Monitoring code for a standing crop ("Remaining Rice").
+STANDING_CODE = 175
+#: Official Harvest Monitoring code for a harvested crop ("Harvested").
+HARVESTED_CODE = 82
+CODE = {"standing": STANDING_CODE, "harvested": HARVESTED_CODE}
+
+ACRE = 4046.8564224                 # m2 per acre
+METRIC_CRS = 32646                  # all geometry work and every area measure happen in this CRS
+DELIVERY_CRS = 4326                 # the buyer's CRS, also the delivery CRS
+OUT = Path("processed/_batch/s2_2026/harvest_status")
+DEFAULT_CONFIG = Path("secrets/harvest_status_local.json")
+DEFAULT_IMAGES = Path("data/s2_dates_masks")
+DEFAULT_FIELDS_ROOT = Path("processed/_batch/s2_2026/rice_map_2026-10-05_qc")
+
+#: A field gives a part of a buyer polygon only when it overlaps the polygon by at least this many m2; a thinner
+#: touch is a boundary mismatch between the two layers, not a field inside the polygon.
+MIN_OVERLAP_M2 = 100.0
+#: A single-part piece smaller than this (m2) left by a cut is floating-point dust from the unions (seen: 1e-7 to
+#: 3e-6 m2, a pixel is 100 m2), not a field piece; it is dropped and its area reported (``crumbs_m2``).
+CRUMB_M2 = 1.0
+#: A piece created by cutting that is smaller than this (acres) gets ``review = small_clipped``.
+SMALL_PIECE_AC = 0.1
+#: A polygon larger than this (acres) that could not be divided (no field layer) gets a review note.
+NOT_DIVIDED_AC = 2.0
+#: A part with fewer pixels than this has no usable curve (its median would be one or two edge pixels).
+MIN_PART_PIXELS = 3
+#: Image zones: a part larger than this (acres) that no field boundary divides is examined for zones of different
+#: harvest state (owner, 28 Nov 2026: some large single-field polygons are partly cut).
+ZONE_MIN_PART_ACRES = 1.0
+#: A zone smaller than this (acres; 0.25 ac = 10 pixels of 10 m, so a zone needs at least 10 pixels) is absorbed by
+#: the neighbouring zone it shares most pixel edges with.
+ZONE_MIN_ACRES = 0.25
+ZONE_MIN_PIXELS = int(round(ZONE_MIN_ACRES * ACRE / 100.0))
+#: ``clear`` band value (cloud score x 100) from which a pixel counts as clear.
+CLEAR_MIN = 60
+#: A part whose ``drop_share`` lies within this fraction of CUT_SHARE (either side) is "close to the cut level".
+CLOSE_BAND = 0.4
+#: First image date read: well before the monsoon crop's green-up, so the rule sees the empty field and the rise.
+SERIES_START = "2026-06-01"
+#: Default reference day: latest date in this window with >= REF_MIN_CLEAR of the area's valid pixels clear ...
+REF_WINDOW = ("2026-11-15", "2026-11-23")
+REF_MIN_CLEAR = 0.8
+#: ... else the clearest date in this wider window (and a review note on every part).
+REF_FALLBACK = ("2026-11-01", "2026-11-23")
+#: Day numbers are counted from this day, as crop_stage does.
+DAY0 = pd.Timestamp("2026-01-01")
+
+REVIEW_SMALL = "small_clipped"
+REVIEW_NOT_DIVIDED = "not divided (no field layer)"
+REVIEW_NO_VIEW = "no clear view: not classified"
+REVIEW_INHERITED = "no clear view: label of the rest of the polygon"
+REVIEW_CLOSE = "close to the cut level"
+REVIEW_FEW_PIXELS = f"fewer than {MIN_PART_PIXELS} pixels"
+REVIEW_OUTSIDE = "image date outside 15-23 Nov"
+FILE_RE = re.compile(r"_S2_(\d{4}-\d{2}-\d{2})\.tif$")
+
+
+# ----------------------------------------------------------------------------------------------- inputs
+def load_config(path=DEFAULT_CONFIG) -> dict:
+    """The local JSON config. Why: the buyer's file names contain private names, so they may never be written in
+    this public module; they live in a git-ignored file and are passed in from there."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"local config {p} not found (see the module docstring for its keys)")
+    cfg = json.loads(p.read_text())
+    for k in ("buyer_polygons", "polygon_aoi"):
+        if k not in cfg:
+            raise KeyError(f"local config {p} lacks '{k}'")
+    return cfg
+
+
+def area_rows(cfg: dict) -> dict[int, np.ndarray]:
+    """{area id: sorted buyer row numbers}. Why: the buyer layer is one big file for all areas; the lookup table
+    says which rows belong to which area so each area reads only its own rows."""
+    t = pd.read_parquet(cfg["polygon_aoi"])
+    return {int(k): np.sort(v.to_numpy()) for k, v in t.groupby("internal").groups.items()}
+
+
+def buyer_polygons(aoi: int, cfg: dict, rows: np.ndarray | None = None):
+    """The buyer polygons of one area, untouched, EPSG:4326, indexed by their row number (``src_row``) in the
+    buyer file. Why random access by row (fid): the file holds ~200,000 polygons and one area needs a few thousand;
+    the original geometry objects read here are the ones written back for polygons that are not cut."""
+    import pyogrio
+
+    if rows is None:
+        rows = area_rows(cfg)[int(aoi)]
+    g = pyogrio.read_dataframe(cfg["buyer_polygons"], fids=np.asarray(rows, dtype="int64"))
+    g.index = pd.Index(np.asarray(rows, dtype="int64"), name="src_row")
+    if g.crs is None or g.crs.to_epsg() != DELIVERY_CRS:
+        raise ValueError(f"buyer polygons are in {g.crs}, expected EPSG:{DELIVERY_CRS}")
+    return g
+
+
+def aoi_name(aoi: int, cfg: dict | None) -> str | None:
+    """The area's ``aoi_id`` (its folder / file name) from the polygon-to-area table, or None. Why: folders of the
+    reviewed field layers carry this name, while the module works with the internal number."""
+    path = (cfg or {}).get("polygon_aoi")
+    if not path or not Path(path).is_file():
+        return None
+    t = pd.read_parquet(path, columns=["aoi_id", "internal"])
+    hit = t.loc[t["internal"] == int(aoi), "aoi_id"]
+    return str(hit.iloc[0]) if len(hit) else None
+
+
+def field_layer(aoi: int, cfg: dict | None = None):
+    """The real field boundaries of one area (EPSG:32646, one row per ``field_id``, rice rows only) or None.
+
+    Why: the buyer polygons are dissolved groups; the field layer is what lets a big polygon be divided into the
+    fields it really holds. Where to look: an explicit path in ``cfg["field_layers"][<area id>]`` first (a hand-
+    cleaned layer), else the QC delivery folder ``<fields_root>/<set folder>/<aoi_id>/<aoi_id>_fields_qc.gpkg``
+    where ``aoi_id`` is the area's name in the polygon-to-area table (e.g. ``aoi1``, ``b2_aoi233``; the reviewed
+    layers are named by it, not by the internal number); ``aoi<ID>`` is tried when the table has no name.
+    Pieces of one field (same ``field_id``) are joined into one geometry; rows with ``major_class`` other than
+    ``rice`` are dropped when that column exists. Returns None when the area has no field layer (then every
+    polygon is one part)."""
+    cfg = cfg or {}
+    over = (cfg.get("field_layers") or {}).get(str(int(aoi)))
+    if over:
+        path = Path(over)
+        if not path.is_file():
+            raise FileNotFoundError(f"field layer override for area {aoi} not found: {path}")
+    else:
+        root = Path(cfg.get("fields_root") or DEFAULT_FIELDS_ROOT)
+        hits = []
+        for name in dict.fromkeys([aoi_name(aoi, cfg), f"aoi{int(aoi)}"]):
+            if name and not hits:
+                hits = sorted(glob.glob(str(root / "*" / name / f"{name}_fields_qc.gpkg")))
+        if not hits:
+            return None
+        if len(hits) > 1:
+            raise RuntimeError(f"area {aoi}: more than one field layer found: {hits}")
+        path = Path(hits[0])
+    f = load_fields(path)                       # gives an id to hand-drawn fields that have none
+    if "major_class" in f.columns:
+        f = f[f["major_class"].astype(str) == "rice"]
+    f = f.to_crs(METRIC_CRS)
+    f = f[~f.geometry.is_empty & f.geometry.notna()]
+    out = f.dissolve(by="field_id", as_index=False)[["field_id", "geometry"]]
+    out["geometry"] = [_polygonal(g) for g in out.geometry]
+    out = out[~out.geometry.is_empty].sort_values("field_id").reset_index(drop=True)
+    return out
+
+
+# ----------------------------------------------------------------------------------------------- geometry
+def _polygonal(g):
+    """Only the polygon parts of ``g`` after ``make_valid`` (or an empty polygon). Why: intersections and
+    differences return lines and points where boundaries touch; those have no area and must not become parts."""
+    import shapely
+    from shapely.geometry import MultiPolygon, Polygon
+
+    if g is None or g.is_empty:
+        return Polygon()
+    if not g.is_valid:
+        g = shapely.make_valid(g)
+    if isinstance(g, (Polygon, MultiPolygon)):
+        return g
+    polys = [p for p in shapely.get_parts(g) if isinstance(p, (Polygon, MultiPolygon)) and not p.is_empty]
+    if not polys:
+        return Polygon()
+    return shapely.union_all(polys)
+
+
+def _shared_length(a, b) -> float:
+    """Length of the boundary that ``a`` and ``b`` share. Why the small buffer: two polygons cut from the same
+    operations share edges only up to floating-point noise, so an exact line intersection can come out empty."""
+    return float(a.buffer(1e-3).intersection(b.boundary).length)
+
+
+def make_parts(poly, fields, sindex=None) -> list[tuple[str | None, object]]:
+    """Divide one buyer polygon (EPSG:32646) into parts along the field boundaries: ``[(field_id, geometry), ...]``.
+
+    Why: the polygon is a dissolved group of fields; each field is labelled as one unit. How:
+
+    * every field overlapping the polygon by >= MIN_OVERLAP_M2 gives ``polygon ∩ field``; fields are taken in
+      ``field_id`` order and each one only gets what earlier fields did not take, so parts never overlap even when
+      two fields overlap each other;
+    * the rest of the polygon (gaps between fields, strips along the edge) is split into its connected pieces and
+      each piece is attached to the part with the longest shared boundary (the nearest part when it touches none),
+      so the parts tile the polygon completely;
+    * fewer than two parts -> the polygon itself is the one part (with the field id when exactly one field).
+
+    ``fields`` is a GeoDataFrame with ``field_id`` and geometry (or None); ``sindex`` an optional spatial index of it.
+    """
+    import shapely
+
+    poly = _polygonal(poly)
+    if fields is None or len(fields) == 0 or poly.is_empty:
+        return [(None, poly)]
+    idx = (sindex if sindex is not None else fields.sindex).query(poly, predicate="intersects")
+    cand = fields.iloc[np.sort(idx)].sort_values("field_id")
+    pieces: list[list] = []
+    for fid, fg in zip(cand["field_id"], cand.geometry):
+        piece = _polygonal(poly.intersection(fg))
+        if piece.is_empty or piece.area < MIN_OVERLAP_M2:
+            continue
+        # only what earlier fields did not take (overlapping fields); only earlier pieces that touch it are used
+        earlier = [g for _, g in pieces if g.intersects(piece)]
+        if earlier:
+            piece = _polygonal(piece.difference(shapely.union_all(earlier)))
+            if piece.is_empty or piece.area < MIN_OVERLAP_M2:
+                continue
+        pieces.append([str(fid), piece])
+    if len(pieces) < 2:
+        return [(pieces[0][0] if pieces else None, poly)]
+    return attach_leftovers(poly, pieces)
+
+
+def attach_leftovers(poly, pieces) -> list[tuple]:
+    """Make ``pieces`` (``[[key, geometry], ...]``, disjoint, inside ``poly``) tile ``poly`` exactly: every connected
+    piece of ``poly`` that no piece covers is added to the piece with the longest shared boundary (the nearest one
+    when it touches none). Why: field outlines (and pixel outlines of image zones) never follow the buyer's outline
+    exactly; the gaps and edge strips must still belong to some part so no area is lost. Returns ``[(key, geom)]``."""
+    import shapely
+
+    pieces = [[k, g] for k, g in pieces]
+    geoms = np.array([g for _, g in pieces], dtype=object)
+    rest = _polygonal(poly.difference(shapely.union_all(geoms)))
+    comps = [c for c in ([] if rest.is_empty else shapely.get_parts(rest)) if not c.is_empty and c.area > 0]
+    if comps:
+        # Each leftover piece goes to the part (as cut from its field, before any leftover was added) with the
+        # longest shared boundary. Leftover pieces are separate connected areas, so they can touch each other only
+        # at a point: deciding against the original parts loses nothing and keeps the work vectorised.
+        comps = np.array(comps, dtype=object)
+        cbuf = shapely.buffer(comps, 1e-3)              # see _shared_length: tolerance for floating-point edges
+        tree = shapely.STRtree(geoms)
+        ci, pj = tree.query(cbuf, predicate="intersects")
+        shared = shapely.length(shapely.intersection(cbuf[ci], shapely.boundary(geoms[pj])))
+        best = np.full(len(comps), -1)
+        best_len = np.zeros(len(comps))
+        for c, j, ln in zip(ci, pj, shared):
+            if ln > best_len[c] or (ln == best_len[c] and ln > 0 and j < best[c]):
+                best[c], best_len[c] = j, ln
+        lonely = np.flatnonzero(best < 0)
+        if len(lonely):
+            qi, qj = tree.query_nearest(comps[lonely], all_matches=False)
+            best[lonely[qi]] = qj
+        for j in range(len(pieces)):
+            mine = list(comps[best == j])
+            if mine:
+                pieces[j][1] = _polygonal(shapely.union_all([pieces[j][1]] + mine))
+    return [(k, g) for k, g in pieces]
+
+
+def area_parts(polys_m, fields):
+    """Parts of every buyer polygon of one area: GeoDataFrame ``src_row, part, field_id, geometry`` (EPSG:32646),
+    in buyer-row then part order (deterministic). Why one table: the pixels of all parts are then rasterized once."""
+    import geopandas as gpd
+
+    sidx = fields.sindex if fields is not None and len(fields) else None
+    rows = []
+    for src, g in zip(polys_m.index, polys_m.geometry):
+        for k, (fid, pg) in enumerate(make_parts(g, fields, sidx)):
+            rows.append({"src_row": int(src), "part": k, "field_id": fid, "geometry": pg})
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=METRIC_CRS)
+
+
+def tiling_errors(poly, part_geoms) -> dict:
+    """How far ``part_geoms`` are from tiling ``poly`` exactly (m2): area of overlaps between parts and of the
+    symmetric difference between their union and the polygon. Why: the cut must neither lose nor double any area."""
+    import shapely
+
+    gs = list(part_geoms)
+    overlap = 0.0
+    if len(gs) > 1:
+        tree = shapely.STRtree(gs)
+        a, b = tree.query(gs, predicate="intersects")
+        for i, j in zip(a, b):
+            if i < j:
+                overlap += float(gs[i].intersection(gs[j]).area)
+    u = shapely.union_all(gs)
+    return {"overlap_m2": overlap, "union_diff_m2": float(shapely.symmetric_difference(u, _polygonal(poly)).area)}
+
+
+# ----------------------------------------------------------------------------------------------- pixels
+def label_image(parts_m, transform, shape) -> np.ndarray:
+    """Raster (``shape``) of part numbers 1..n on the image grid (0 = no part), pixel centre inside. Why one image
+    for all parts: each satellite image is then read once per area and grouped, not once per part."""
+    from rasterio.features import rasterize
+
+    if not len(parts_m):
+        return np.zeros(shape, dtype="int32")
+    return rasterize(((g, i + 1) for i, g in enumerate(parts_m.geometry) if not g.is_empty), out_shape=shape,
+                     transform=transform, fill=0, dtype="int32", all_touched=False)
+
+
+def interior_mask(lab: np.ndarray) -> np.ndarray:
+    """Pixels whose four neighbours carry the same label (image edge excluded), as ``crop_stage.field_pixels``
+    defines interior. Why: edge pixels mix the field with bunds, roads and the neighbour's crop."""
+    h, w = lab.shape
+    same = np.ones((h, w), dtype=bool)
+    same[1:, :] &= lab[1:, :] == lab[:-1, :]
+    same[:-1, :] &= lab[:-1, :] == lab[1:, :]
+    same[:, 1:] &= lab[:, 1:] == lab[:, :-1]
+    same[:, :-1] &= lab[:, :-1] == lab[:, 1:]
+    same[[0, -1], :] = False
+    same[:, [0, -1]] = False
+    return same & (lab > 0)
+
+
+def used_pixels(lab: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(flat pixel ids, their part number, pixels per part)`` of the pixels each part is judged on: its interior
+    pixels, or all its pixels when it has no interior one (same choice as ``crop_stage.stage``). The third array
+    (index = part number) counts ALL pixels of each part."""
+    flat = lab.ravel()
+    inner = interior_mask(lab).ravel()
+    n = int(flat.max()) if flat.size else 0
+    n_all = np.bincount(flat, minlength=n + 1)
+    n_inner = np.bincount(flat[inner], minlength=n + 1)
+    use = (flat > 0) & (inner | (n_inner[flat] == 0))
+    ids = np.flatnonzero(use)
+    return ids, flat[ids], n_all
+
+
+def image_dates(aoi: int, folder=DEFAULT_IMAGES, start: str = SERIES_START, end: str | None = None):
+    """Sorted ``[(date, path)]`` of one area's per-date images from ``start`` up to ``end`` (inclusive). Why from
+    June: the rule needs the empty field before this crop's green-up, but not the previous season."""
+    rows = []
+    for p in Path(folder, f"aoi{int(aoi)}").glob(f"aoi{int(aoi)}_*_S2_*.tif"):
+        m = FILE_RE.search(p.name)
+        if not m:
+            continue
+        d = pd.Timestamp(m.group(1))
+        if d >= pd.Timestamp(start) and (end is None or d <= pd.Timestamp(end)):
+            rows.append((d, p))
+    return sorted(rows)
+
+
+def read_series(files, pixel_ids=None):
+    """Read B4, B8 and ``clear`` of every image once. Returns ``(grid, dates, ndvi, clear, clear_share)``:
+    ``ndvi`` / ``clear`` are (n_dates, n_pixels) for ``pixel_ids`` (all pixels when None), ``clear_share`` = share of
+    the image's valid pixels that are clear (for choosing the reference day). Fails when the images do not share one
+    grid. Why keep only the used pixels: memory stays small however many dates an area has."""
+    import rasterio
+
+    grid, dates, nd, cl, share = None, [], [], [], []
+    for d, p in files:
+        with rasterio.open(p) as src:
+            g = (src.crs.to_string() if src.crs else None, tuple(src.transform)[:6], src.width, src.height)
+            if grid is None:
+                grid = {"crs": src.crs, "transform": src.transform, "shape": (src.height, src.width), "key": g}
+            elif g != grid["key"]:
+                raise ValueError(f"{p.name}: grid {g} differs from the first image's {grid['key']}")
+            names = list(src.descriptions)
+            try:
+                bands = [names.index(b) + 1 for b in ("B4", "B8", "clear")]
+            except ValueError as e:
+                raise ValueError(f"{p.name}: band descriptions {names} lack B4 / B8 / clear") from e
+            b4, b8, c = (a.astype("float32") for a in src.read(bands))
+        valid = (b4 > 0) & (b8 > 0)
+        clear = valid & (c >= CLEAR_MIN)
+        nv = int(valid.sum())
+        share.append(clear.sum() / nv if nv else np.nan)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ndvi = (b8 - b4) / (b8 + b4)
+        ndvi, clear = ndvi.ravel(), clear.ravel()
+        if pixel_ids is not None:
+            ndvi, clear = ndvi[pixel_ids], clear[pixel_ids]
+        dates.append(d)
+        nd.append(ndvi.astype("float32"))
+        cl.append(clear)
+    if grid is None:
+        raise FileNotFoundError("no images")
+    return grid, pd.DatetimeIndex(dates), np.array(nd), np.array(cl, dtype=bool), np.array(share, dtype=float)
+
+
+def reference_day(dates, clear_share) -> tuple[pd.Timestamp, bool]:
+    """``(reference day, inside the main window)``. Why: the status must be read on a clear image; the latest
+    date of 15-23 Nov with >= 80 % of the area clear, else the clearest date of 1-23 Nov (flagged)."""
+    d = pd.DatetimeIndex(dates)
+    s = np.asarray(clear_share, float)
+    lo, hi = (pd.Timestamp(x) for x in REF_WINDOW)
+    ok = (d >= lo) & (d <= hi) & (np.nan_to_num(s) >= REF_MIN_CLEAR)
+    if ok.any():
+        return d[np.flatnonzero(ok)[-1]], True
+    lo, hi = (pd.Timestamp(x) for x in REF_FALLBACK)
+    w = np.flatnonzero((d >= lo) & (d <= hi) & np.isfinite(s))
+    if not len(w):
+        raise ValueError("no image between 1 and 23 Nov to read the status on")
+    best = w[np.argmax(s[w])]                       # first of equal maxima; ties are rare and harmless
+    return d[best], False
+
+
+def part_curves(part_of_pixel, n_parts, ndvi, clear) -> tuple[np.ndarray, np.ndarray]:
+    """Per part and date: median NDVI over its clear used pixels, and the share of its used pixels that are clear.
+    Both (n_parts, n_dates), part number p at row p-1. Why grouped: one pass over a (pixels x dates) table instead
+    of a loop over parts."""
+    vals = np.where(clear, ndvi, np.nan).T                                     # (pixels, dates)
+    df = pd.DataFrame(vals)
+    df["p"] = part_of_pixel
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = df.groupby("p").median().reindex(range(1, n_parts + 1)).to_numpy()
+    sh = pd.DataFrame(clear.T.astype(float)).assign(p=part_of_pixel).groupby("p").mean()
+    sh = sh.reindex(range(1, n_parts + 1)).fillna(0.0).to_numpy()
+    return med, sh
+
+
+# ----------------------------------------------------------------------------------------------- image zones
+_FOUR = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]])      # 4-connectivity for scipy.ndimage.label
+
+
+def smooth_series(vals: np.ndarray) -> np.ndarray:
+    """Per date, the median of each pixel's 3x3 neighbourhood, NaN ignored. ``vals`` is (dates, h, w) with NaN
+    wherever a pixel is cloudy or not in the part, so other parts and the outside never mix in. Why: a single
+    pixel's NDVI is noisy (haze, mixed edges); its small neighbourhood inside the same part is steadier, while still
+    following the edge of a cut block."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    pad = np.pad(vals, ((0, 0), (1, 1), (1, 1)), constant_values=np.nan)
+    win = sliding_window_view(pad, (3, 3), axis=(1, 2))            # (dates, h, w, 3, 3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(win.reshape(*win.shape[:3], 9), axis=-1)
+
+
+def pixel_labels(days: np.ndarray, smooth: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Provisional label per pixel of the part (1 standing, 2 harvested, 0 no data, -1 outside the part) from the
+    project rule on the pixel's smoothed series. Why: ONLY to draw zone outlines; the label each zone finally gets
+    comes from the zone's own median curve, like any part."""
+    out = np.full(mask.shape, -1, dtype="int8")
+    code = {"standing": 1, "harvested": 2}
+    for r, c in zip(*np.nonzero(mask)):
+        v = smooth[:, r, c]
+        ok = np.isfinite(v)
+        out[r, c] = code.get(field_status(days[ok], v[ok])["status"], 0)
+    return out
+
+
+def _edge_pairs(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Zone ids on both sides of every pixel edge between two different zones (0 = outside, left out)."""
+    a = np.concatenate([z[:, :-1].ravel(), z[:-1, :].ravel()])
+    b = np.concatenate([z[:, 1:].ravel(), z[1:, :].ravel()])
+    keep = (a != b) & (a > 0) & (b > 0)
+    return a[keep], b[keep]
+
+
+def _merge_into_neighbour(z: np.ndarray, k: int) -> bool:
+    """Give zone ``k`` to the neighbouring zone it shares most pixel edges with (lowest id on a tie). A zone that
+    touches no other zone (a separate piece of a multi-part field, or one joined only at a corner) goes to the zone
+    with the nearest pixel. False only when no other zone exists."""
+    from scipy import ndimage
+
+    a, b = _edge_pairs(z)
+    other = np.concatenate([b[a == k], a[b == k]])
+    if len(other):
+        ids, cnt = np.unique(other, return_counts=True)
+        z[z == k] = ids[np.argmax(cnt)]                          # argmax = first maximum = lowest id
+        return True
+    rest = (z > 0) & (z != k)
+    if not rest.any():
+        return False
+    dist, (ri, ci) = ndimage.distance_transform_edt(~rest, return_indices=True)
+    mine = np.flatnonzero((z == k).ravel())
+    best = mine[np.argmin(dist.ravel()[mine])]                   # first minimum in row-major order
+    z[z == k] = z.ravel()[ri.ravel()[best] * z.shape[1] + ci.ravel()[best]]
+    return True
+
+
+def zone_map(prov: np.ndarray, min_pixels: int = ZONE_MIN_PIXELS) -> np.ndarray:
+    """Zones (ids 1..n, 0 outside) from the provisional pixel labels of one part.
+
+    * 4-connected groups of equal label (standing / harvested);
+    * each group of no-data pixels joins the neighbouring group it touches most;
+    * a zone with fewer than ``min_pixels`` pixels is absorbed by the neighbour it shares most edges with,
+      smallest first, again and again until none is left.
+
+    Why: the pixel map is speckled; only blocks of at least a quarter acre are real enough to cut a polygon for.
+    Deterministic: ties go to the lowest id; ids are renumbered in row-major order of their first pixel."""
+    from scipy import ndimage
+
+    z = np.zeros(prov.shape, dtype="int32")
+    nxt = 0
+    nodata_ids = []
+    for val in (1, 2, 0):
+        lab, n = ndimage.label(prov == val, structure=_FOUR)
+        z[lab > 0] = lab[lab > 0] + nxt
+        if val == 0:
+            nodata_ids = list(range(nxt + 1, nxt + n + 1))
+        nxt += n
+    if len(nodata_ids) == nxt:                    # the whole part has no data: one zone
+        return (prov >= 0).astype("int32")
+    for k in nodata_ids:
+        _merge_into_neighbour(z, k)
+    stuck: set = set()
+    while True:
+        ids, cnt = np.unique(z[z > 0], return_counts=True)
+        small = [(c, i) for i, c in zip(ids, cnt) if c < min_pixels and i not in stuck]
+        if not small or len(ids) < 2:
+            break
+        c, k = min(small)
+        if not _merge_into_neighbour(z, int(k)):
+            stuck.add(k)
+    flat = z.ravel()
+    ids, first = np.unique(flat[flat > 0], return_index=True)
+    order = ids[np.argsort(np.flatnonzero(flat > 0)[first])]
+    remap = np.zeros(int(z.max()) + 1, dtype="int32")
+    remap[order] = np.arange(1, len(order) + 1)
+    return remap[z]
+
+
+def zone_geometries(part_geom, z: np.ndarray, transform) -> list[tuple[int, object]]:
+    """Zone outlines tiling ``part_geom`` exactly: the zone's pixels polygonized on the image grid, clipped to the
+    part, and the slivers between pixel edges and the part outline attached by :func:`attach_leftovers`. Why: the
+    parts must keep tiling the buyer polygon; pixel squares alone stick out of it and leave gaps along its edge."""
+    import shapely
+    from rasterio.features import shapes
+    from shapely.geometry import shape
+
+    by = {}
+    for geom, v in shapes(z.astype("int32"), mask=z > 0, transform=transform, connectivity=4):
+        by.setdefault(int(v), []).append(shape(geom))
+    pieces = []
+    for k in sorted(by):
+        g = _polygonal(shapely.union_all(by[k]).intersection(part_geom))
+        if not g.is_empty and g.area > 0:
+            pieces.append([k, g])
+    if len(pieces) < 2:
+        return [(pieces[0][0] if pieces else 1, part_geom)]
+    return attach_leftovers(part_geom, pieces)
+
+
+def split_zones(parts, lab, transform, stored_ids, days, ndvi, clear, min_part_acres: float | None = None):
+    """Replace every part larger than ``min_part_acres`` that has two or more image zones by its zones.
+
+    ``lab`` = label image of ``parts`` (part number = row position + 1); ``stored_ids`` = sorted flat pixel ids whose
+    ``ndvi`` / ``clear`` columns were read (all pixels of all parts); ``days`` = day numbers of the dates up to the
+    reference day. Returns the new parts table (zone parts carry ``zone`` 1..n, ``from_zone`` True and the parent's
+    ``field_id``) and counts. Why: some large polygons are one delineated field but are partly cut; without field
+    boundaries the image itself shows where the cut block is."""
+    import geopandas as gpd
+    from rasterio.windows import Window
+    from rasterio.windows import transform as win_transform
+    from scipy import ndimage
+
+    min_part_acres = ZONE_MIN_PART_ACRES if min_part_acres is None else min_part_acres
+    stats = {"parts_examined": 0, "parts_divided": 0, "zones_made": 0, "pixel_rule_calls": 0}
+    boxes = ndimage.find_objects(lab)
+    rows = []
+    w = lab.shape[1]
+    for i, r in enumerate(parts.itertuples(index=False)):
+        base = {k: getattr(r, k) for k in parts.columns if k != "geometry"}
+        sl = boxes[i] if i < len(boxes) else None
+        if r.area_ac <= min_part_acres or sl is None:
+            rows.append({**base, "zone": 0, "from_zone": False, "geometry": r.geometry})
+            continue
+        stats["parts_examined"] += 1
+        mask = lab[sl] == i + 1
+        rr, cc = np.nonzero(mask)
+        flat = (rr + sl[0].start) * w + (cc + sl[1].start)
+        col = np.searchsorted(stored_ids, flat)
+        vals = np.full((len(days),) + mask.shape, np.nan, dtype="float32")
+        vals[:, rr, cc] = np.where(clear[:, col], ndvi[:, col], np.nan)
+        prov = pixel_labels(days, smooth_series(vals), mask)
+        stats["pixel_rule_calls"] += int(mask.sum())
+        z = zone_map(prov)
+        if int(z.max()) < 2:
+            rows.append({**base, "zone": 0, "from_zone": False, "geometry": r.geometry})
+            continue
+        tr = win_transform(Window(sl[1].start, sl[0].start, mask.shape[1], mask.shape[0]), transform)
+        geoms = zone_geometries(r.geometry, z, tr)
+        if len(geoms) < 2:
+            rows.append({**base, "zone": 0, "from_zone": False, "geometry": r.geometry})
+            continue
+        stats["parts_divided"] += 1
+        stats["zones_made"] += len(geoms)
+        for k, (zk, g) in enumerate(geoms):
+            rows.append({**base, "zone": k + 1, "from_zone": True, "geometry": g})
+    out = gpd.GeoDataFrame(rows, geometry="geometry", crs=parts.crs)
+    out["part"] = out.groupby("src_row").cumcount()
+    out["area_ac"] = out.geometry.area / ACRE
+    return out.reset_index(drop=True), stats
+
+
+# ----------------------------------------------------------------------------------------------- labels
+def close_to_cut(drop_share) -> bool:
+    """True when ``drop_share`` lies within CLOSE_BAND of CUT_SHARE on either side. Why: such a part could flip
+    with one hazy view; a reviewer should look at it first (same idea as ``crop_stage.stage``)."""
+    return bool(np.isfinite(drop_share) and abs(drop_share - CUT_SHARE) <= CLOSE_BAND * CUT_SHARE)
+
+
+def resolve_labels(status: list[str], areas: list[float]) -> tuple[list[str | None], list[str]]:
+    """Final label of each part of ONE buyer polygon, and a review note per part. A part with "no data" takes the
+    area-weighted majority label of the polygon's other parts (a tie goes to standing, the October state); when no
+    part has data the labels are None (the caller writes the polygon as standing with a review note). Why: a sliver
+    or an always-cloudy part has no curve of its own, and its neighbours in the same dissolved group are the best
+    evidence."""
+    have = [i for i, s in enumerate(status) if s in CODE]
+    if not have:
+        return [None] * len(status), [REVIEW_NO_VIEW] * len(status)
+    w = {"standing": 0.0, "harvested": 0.0}
+    for i in have:
+        w[status[i]] += float(areas[i])
+    major = "harvested" if w["harvested"] > w["standing"] else "standing"
+    labels, notes = [], []
+    for s in status:
+        if s in CODE:
+            labels.append(s)
+            notes.append("")
+        else:
+            labels.append(major)
+            notes.append(REVIEW_INHERITED)
+    return labels, notes
+
+
+def _join_notes(notes) -> str:
+    seen = []
+    for n in notes:
+        for x in str(n).split("; "):
+            if x and x not in seen:
+                seen.append(x)
+    return "; ".join(seen)
+
+
+def polygon_output(src_row: int, original, poly_m, parts: list[dict]) -> tuple[list[dict], dict]:
+    """Output rows for one buyer polygon from its labelled parts (``label``, ``review``, ``geometry`` in EPSG:32646).
+
+    Why: the owner's rule - all parts agree -> the ORIGINAL geometry object, untouched (same vertices); labels
+    differ -> one polygon per label, dissolved, split into single-part pieces, small pieces flagged. Returns the rows
+    (geometry in EPSG:4326 for cut pieces after reprojection, the original object otherwise) and the tiling check
+    of the cut pieces (zeros for an unsplit polygon)."""
+    import geopandas as gpd
+    import shapely
+
+    labels = [p["label"] if p["label"] in CODE else None for p in parts]     # None / NaN = no label at all
+    area_ac = lambda g: round(float(g.area) / ACRE, 3)  # noqa: E731
+    if len(set(labels)) == 1:
+        lab = labels[0] if labels[0] is not None else "standing"
+        return [{"src_row": src_row, "status": lab, "area_ac": area_ac(poly_m),
+                 "review": _join_notes(p["review"] for p in parts), "geometry": original, "cut": False}], \
+            {"overlap_m2": 0.0, "union_diff_m2": 0.0, "crumbs_m2": 0.0}
+    rows, metric, crumbs = [], [], 0.0
+    for lab in ("standing", "harvested"):
+        mine = [p for p in parts if p["label"] == lab]
+        if not mine:
+            continue
+        u = _polygonal(shapely.union_all([p["geometry"] for p in mine]))
+        for piece in sorted(shapely.get_parts(u), key=lambda g: (-g.area, g.centroid.x, g.centroid.y)):
+            if piece.is_empty:
+                continue
+            if piece.area < CRUMB_M2:
+                crumbs += float(piece.area)
+                continue
+            near = [p["review"] for p in mine if p["geometry"].intersection(piece).area > 0]
+            note = _join_notes(near + ([REVIEW_SMALL] if piece.area / ACRE < SMALL_PIECE_AC else []))
+            metric.append(piece)
+            rows.append({"src_row": src_row, "status": lab, "area_ac": area_ac(piece), "review": note,
+                         "geometry": piece, "cut": True})
+    check = tiling_errors(poly_m, metric)
+    check["crumbs_m2"] = crumbs
+    out = gpd.GeoSeries([r["geometry"] for r in rows], crs=METRIC_CRS).to_crs(DELIVERY_CRS)
+    for r, g in zip(rows, out):
+        r["geometry"] = g
+    return rows, check
+
+
+# ----------------------------------------------------------------------------------------------- one area
+def out_dir(aoi: int, out_root=OUT) -> Path:
+    return Path(out_root) / f"aoi{int(aoi)}"
+
+
+def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows=None, zones: bool = True) -> dict:
+    """Label every buyer polygon of one area and write the outputs; returns the summary. Steps: parts from the
+    field layer -> one label image -> every image read once (all pixels of all parts) -> reference day -> image
+    zones inside large parts (``zones``) -> part curves -> rule per part -> no-data parts inherit -> polygons
+    written back whole or cut. Why one function per area: areas are independent, so many run side by side in a
+    process pool."""
+    import geopandas as gpd
+
+    t0 = time.time()
+    timing = {}
+    aoi = int(aoi)
+    buyer = buyer_polygons(aoi, cfg, rows)
+    polys_m = buyer.to_crs(METRIC_CRS)            # a reprojected COPY for geometry work; `buyer` stays untouched
+    fields = field_layer(aoi, cfg)
+    timing["read_vectors_s"] = time.time() - t0
+
+    t = time.time()
+    parts = area_parts(polys_m.geometry, fields)
+    parts["area_ac"] = parts.geometry.area / ACRE
+    timing["parts_s"] = time.time() - t
+
+    t = time.time()
+    end = max(pd.Timestamp(ref_day), pd.Timestamp(REF_FALLBACK[1])) if ref_day else pd.Timestamp(REF_FALLBACK[1])
+    files = image_dates(aoi, cfg.get("images") or DEFAULT_IMAGES, SERIES_START, str(end.date()))
+    if not files:
+        raise FileNotFoundError(f"area {aoi}: no images in {cfg.get('images') or DEFAULT_IMAGES}")
+    import rasterio
+
+    with rasterio.open(files[0][1]) as src:
+        transform, shape = src.transform, (src.height, src.width)
+        if src.crs is None or src.crs.to_epsg() != METRIC_CRS:
+            raise ValueError(f"{files[0][1].name}: CRS {src.crs}, expected EPSG:{METRIC_CRS}")
+    lab = label_image(parts, transform, shape)
+    stored = np.flatnonzero(lab.ravel() > 0)              # every pixel of every part, read once
+    grid, dates, ndvi, clear, share = read_series(files, stored)
+    timing["read_images_s"] = time.time() - t
+
+    t = time.time()
+    if ref_day:
+        ref = pd.Timestamp(ref_day)
+        if ref not in dates:
+            raise ValueError(f"area {aoi}: no image on the reference day {ref.date()}")
+        inside = pd.Timestamp(REF_WINDOW[0]) <= ref <= pd.Timestamp(REF_WINDOW[1])
+    else:
+        ref, inside = reference_day(dates, share)
+    keep = dates <= ref
+    dates, ndvi, clear, share = dates[keep], ndvi[keep], clear[keep], share[keep]
+    days = (dates - DAY0).days.to_numpy().astype(float)
+    timing["ref_day_s"] = time.time() - t
+
+    t = time.time()
+    zstats = {"parts_examined": 0, "parts_divided": 0, "zones_made": 0, "pixel_rule_calls": 0}
+    if zones:
+        parts, zstats = split_zones(parts, lab, transform, stored, days, ndvi, clear)
+        if zstats["parts_divided"]:
+            lab = label_image(parts, transform, shape)
+    else:
+        parts["zone"], parts["from_zone"] = 0, False
+    timing["zones_s"] = time.time() - t
+
+    t = time.time()
+    ids, part_of, n_all = used_pixels(lab)
+    col = np.searchsorted(stored, ids)
+    col = np.minimum(col, len(stored) - 1)
+    known = stored[col] == ids                            # a pixel of the new parts that was not read (expected: none)
+    zstats["pixels_not_read"] = int((~known).sum())
+    ids, part_of, col = ids[known], part_of[known], col[known]
+    med, sh = part_curves(part_of, len(parts), ndvi[:, col], clear[:, col])
+    n_used = np.bincount(part_of, minlength=len(parts) + 1)[1:]
+    pix_all = n_all[1:len(parts) + 1] if len(n_all) > 1 else np.zeros(len(parts), int)
+    pix_all = np.pad(pix_all, (0, len(parts) - len(pix_all)))
+
+    status, drop, vdates, vvals = [], [], [], []
+    few = np.zeros(len(parts), dtype=bool)
+    # a polygon that is one part has nobody to inherit from: it is judged on whatever pixels it has (at least one)
+    lone = parts.groupby("src_row")["part"].transform("size").to_numpy() == 1
+    for i in range(len(parts)):
+        ok = (sh[i] >= MIN_CLEAR_SHARE) & np.isfinite(med[i])
+        vdates.append([str(x.date()) for x in dates[ok]])
+        vvals.append([round(float(x), 4) for x in med[i][ok]])
+        few[i] = pix_all[i] < MIN_PART_PIXELS
+        if few[i] and not (lone[i] and pix_all[i] >= 1):
+            r = {"status": "no data", "drop_share": np.nan}
+        else:
+            r = field_status(days[ok], med[i][ok])
+        status.append(r["status"])
+        drop.append(float(r["drop_share"]))
+    parts["pixels"] = pix_all.astype(int)
+    parts["used_pixels"] = n_used.astype(int)
+    parts["n_views"] = [len(v) for v in vvals]
+    parts["rule_status"] = status
+    parts["drop_share"] = drop
+    parts["ndvi_dates"] = vdates
+    parts["ndvi"] = vvals
+
+    labels, notes = [None] * len(parts), [""] * len(parts)
+    for src, grp in parts.groupby("src_row", sort=True):
+        ix = grp.index.to_list()
+        lb, nt = resolve_labels([status[i] for i in ix], [parts.at[i, "area_ac"] for i in ix])
+        for i, a, b in zip(ix, lb, nt):
+            labels[i], notes[i] = a, b
+    big_undivided = fields is None
+    for i in range(len(parts)):
+        extra = []
+        if few[i]:
+            extra.append(REVIEW_FEW_PIXELS)
+        if close_to_cut(drop[i]):
+            extra.append(REVIEW_CLOSE)
+        if big_undivided and parts.at[i, "area_ac"] > NOT_DIVIDED_AC:
+            extra.append(REVIEW_NOT_DIVIDED)
+        if not inside:
+            extra.append(REVIEW_OUTSIDE)
+        notes[i] = _join_notes([notes[i]] + extra)
+    parts["label"] = labels
+    parts["review"] = notes
+    timing["rule_s"] = time.time() - t
+
+    t = time.time()
+    out_rows, worst = [], {"overlap_m2": 0.0, "union_diff_m2": 0.0, "crumbs_m2": 0.0}
+    for src, grp in parts.groupby("src_row", sort=True):
+        prt = [{"label": r.label, "review": r.review, "geometry": r.geometry} for r in grp.itertuples()]
+        rws, chk = polygon_output(int(src), buyer.geometry.loc[src], polys_m.geometry.loc[src], prt)
+        out_rows += rws
+        for k in worst:
+            worst[k] = max(worst[k], chk[k])
+    res = gpd.GeoDataFrame(out_rows, geometry="geometry", crs=DELIVERY_CRS)
+    res["predicted"] = res["status"].map(CODE).astype("int32")
+    res["img_date"] = str(ref.date())
+    res = res[["src_row", "predicted", "status", "area_ac", "img_date", "review", "cut", "geometry"]]
+    part_tiling = {"overlap_m2": 0.0, "union_diff_m2": 0.0}
+    for src, grp in parts.groupby("src_row", sort=True):
+        if len(grp) > 1:
+            c = tiling_errors(polys_m.geometry.loc[src], grp.geometry)
+            for k in part_tiling:
+                part_tiling[k] = max(part_tiling[k], c[k])
+
+    d = out_dir(aoi, out_root)
+    d.mkdir(parents=True, exist_ok=True)
+    res.drop(columns="cut").to_file(d / f"aoi{aoi}_harvest_status.gpkg", driver="GPKG", engine="pyogrio")
+    parts.assign(label=parts["label"].fillna("standing")).to_parquet(d / f"aoi{aoi}_parts.parquet")
+    reviewer_parts(parts, dates, med, sh, share).to_file(d / f"aoi{aoi}_parts.gpkg", driver="GPKG", engine="pyogrio")
+    timing["write_s"] = time.time() - t
+    timing["total_s"] = time.time() - t0
+
+    per_poly = parts.groupby("src_row").size()
+    cut_rows = set(res.loc[res["cut"], "src_row"])
+    rv = res["review"].str.split("; ").explode()
+    summary = {
+        "aoi": aoi, "img_date": str(ref.date()), "img_date_in_window": bool(inside),
+        "ref_day_given": bool(ref_day), "dates_used": len(dates), "first_date": str(dates[0].date()),
+        "clear_share_on_img_date": round(float(share[-1]), 3) if np.isfinite(share[-1]) else None,
+        "field_layer": fields is not None, "fields": 0 if fields is None else int(len(fields)),
+        "polygons_in": int(len(buyer)), "parts": int(len(parts)),
+        "parts_per_polygon": {"min": int(per_poly.min()), "median": float(per_poly.median()),
+                              "max": int(per_poly.max())},
+        "polygons_cut": len(cut_rows), "polygons_out": int(len(res)),
+        "acres_in": round(float(polys_m.area.sum() / ACRE), 3),
+        "acres_standing": round(float(res.loc[res.status == "standing", "area_ac"].sum()), 3),
+        "acres_harvested": round(float(res.loc[res.status == "harvested", "area_ac"].sum()), 3),
+        "polygons_out_standing": int((res.status == "standing").sum()),
+        "polygons_out_harvested": int((res.status == "harvested").sum()),
+        "part_rule_status": {k: int(v) for k, v in pd.Series(status).value_counts().items()},
+        "review_counts": {k: int(v) for k, v in rv[rv != ""].value_counts().items()},
+        "zones": {"on": bool(zones), "min_part_acres": ZONE_MIN_PART_ACRES, "min_zone_acres": ZONE_MIN_ACRES,
+                  **zstats},
+        "check_parts_max_overlap_m2": part_tiling["overlap_m2"],
+        "check_parts_max_union_diff_m2": part_tiling["union_diff_m2"],
+        "check_cut_max_overlap_m2": worst["overlap_m2"],
+        "check_cut_max_union_diff_m2": worst["union_diff_m2"],
+        "check_cut_max_crumbs_dropped_m2": worst["crumbs_m2"],
+        "timing_s": {k: round(v, 2) for k, v in timing.items()},
+    }
+    summary.update(delivery_checks(aoi, buyer, cfg, out_root))
+    (d / f"aoi{aoi}_summary.json").write_text(json.dumps(summary, indent=1))
+    return summary
+
+
+#: Number of latest clear dates written as columns into the reviewer's parts layer.
+REVIEW_DATES = 8
+
+
+def reviewer_parts(parts, dates, med, sh, share, n_dates: int = REVIEW_DATES):
+    """One polygon per final part (EPSG:4326) for a reviewer in QGIS: ``src_row, part, zone, field_id, area_ac,
+    label, rule_status, drop_share, review`` and the part's median NDVI on the area's last ``n_dates`` clear dates
+    (columns ``n_MMDD``; empty where the part itself was not clear enough that day). Why: clicking a part should
+    show why it got its label, without opening the parquet table."""
+    import geopandas as gpd
+
+    clear_days = np.flatnonzero(np.nan_to_num(share) >= MIN_CLEAR_SHARE)[-n_dates:]
+    out = gpd.GeoDataFrame(
+        {"src_row": parts["src_row"].astype(int), "part": parts["part"].astype(int),
+         "zone": parts["zone"].astype(int), "field_id": parts["field_id"].astype(object),
+         "area_ac": parts["area_ac"].round(3), "label": parts["label"].fillna("standing"),
+         "rule_status": parts["rule_status"], "drop_share": parts["drop_share"].round(3),
+         "review": parts["review"]}, geometry=parts.geometry.values, crs=parts.crs)
+    for j in clear_days:
+        v = np.where(sh[:, j] >= MIN_CLEAR_SHARE, med[:, j], np.nan)
+        out[f"n_{dates[j]:%m%d}"] = np.round(v, 3)
+    return out.to_crs(DELIVERY_CRS)
+
+
+def delivery_checks(aoi: int, buyer, cfg: dict | None = None, out_root=OUT) -> dict:
+    """Re-read the written layer and check it against the buyer file: unsplit polygons identical (exact equality,
+    same vertex count), cut polygons tile their original after the delivery reprojection (overlap and union
+    difference in m2, measured in EPSG:32646), every buyer row present. Why re-read: what counts is the file the
+    buyer receives, not the objects in memory."""
+    import geopandas as gpd
+    import shapely
+
+    res = gpd.read_file(out_dir(aoi, out_root) / f"aoi{int(aoi)}_harvest_status.gpkg")
+    n = res.groupby("src_row").size()
+    single = n.index[n == 1]
+    a = res.set_index("src_row").geometry.loc[single]
+    b = buyer.geometry.loc[single]
+    exact = shapely.equals_exact(a.to_numpy(), b.to_numpy(), tolerance=0.0)
+    same_vertices = shapely.get_num_coordinates(a.to_numpy()) == shapely.get_num_coordinates(b.to_numpy())
+    multi = n.index[n > 1]
+    worst_o = worst_u = 0.0
+    if len(multi):
+        rm = res[res.src_row.isin(multi)].to_crs(METRIC_CRS)
+        bm = buyer.loc[multi].to_crs(METRIC_CRS)
+        for src, grp in rm.groupby("src_row"):
+            c = tiling_errors(bm.geometry.loc[src], grp.geometry)
+            worst_o, worst_u = max(worst_o, c["overlap_m2"]), max(worst_u, c["union_diff_m2"])
+    return {"delivered_unsplit": int(len(single)), "delivered_unsplit_exact": int(exact.sum()),
+            "delivered_unsplit_same_vertices": int(same_vertices.sum()),
+            "delivered_all_rows_present": bool(set(buyer.index) == set(res.src_row)),
+            "delivered_single_part": bool((res.geom_type == "Polygon").all()),
+            "delivered_cut_max_overlap_m2": worst_o, "delivered_cut_max_union_diff_m2": worst_u}
+
+
+# ----------------------------------------------------------------------------------------------- many areas
+def quicklook(aoi: int, dates, out_root=OUT, images=DEFAULT_IMAGES, bands=("B5", "B3", "B2")) -> list[Path]:
+    """One picture per image date: the area's image (5-3-2 by default, each band stretched on its own clear pixels)
+    with the delivered polygons outlined in the colour of their label (orange = harvested, cyan = standing).
+
+    Why: a label that says "almost the whole area is cut" has to be looked at on the image before anyone trusts it,
+    and the same picture on an earlier date shows whether the crop was standing then. Written to
+    ``<out_root>/aoi<ID>/quicklook/<date>.png``."""
+    import geopandas as gpd
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import rasterio
+
+    d = out_dir(aoi, out_root)
+    g = gpd.read_file(d / f"aoi{aoi}_harvest_status.gpkg")
+    outs = []
+    for day in dates:
+        f = Path(images) / f"aoi{aoi}" / f"aoi{aoi}_{day[:7]}_S2_{day}.tif"
+        with rasterio.open(f) as ds:
+            des = list(ds.descriptions)
+            img = np.dstack([ds.read(des.index(b) + 1).astype("float32") for b in bands])
+            clear = (ds.read(des.index("clear") + 1) >= CLEAR_MIN) & (img[..., 0] > 0)
+            ext = (ds.bounds.left, ds.bounds.right, ds.bounds.bottom, ds.bounds.top)
+            gm = g.to_crs(ds.crs)
+        ok = clear if clear.sum() > 100 else img[..., 0] > 0
+        for k in range(3):
+            lo, hi = np.percentile(img[..., k][ok], [2, 98])
+            img[..., k] = np.clip((img[..., k] - lo) / max(hi - lo, 1.0), 0, 1) ** 0.7
+        fig, ax = plt.subplots(figsize=(14, 14 * img.shape[0] / img.shape[1]))
+        ax.imshow(img, extent=ext, interpolation="nearest")
+        for row in gm.itertuples():
+            ax.plot(*np.asarray(row.geometry.exterior.coords).T, lw=1.0,
+                    color="#ff8c00" if row.status == "harvested" else "#00e5ff")
+        ax.set_xlim(ext[0], ext[1]), ax.set_ylim(ext[2], ext[3])
+        ax.set_axis_off()
+        ax.set_title(f"{day}  {'-'.join(bands)}  clear {clear.mean():.0%}  orange = harvested, cyan = standing", fontsize=11)
+        out = d / "quicklook" / f"{day}.png"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, dpi=100, bbox_inches="tight")
+        plt.close(fig)
+        outs.append(out)
+    return outs
+
+
+def _worker(args):
+    """Run one area inside a pool worker; a failure is returned, not raised. Why: one broken area must not stop
+    a run over two hundred."""
+    aoi, cfg, ref_day, out_root, rows, zones = args
+    try:
+        s = run_area(aoi, cfg, ref_day, out_root, rows, zones)
+        return aoi, "done", s.get("timing_s", {}).get("total_s"), ""
+    except Exception as e:  # noqa: BLE001 - recorded and reported
+        return aoi, "failed", None, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}"
+
+
+def run(aois, cfg: dict, ref_day: str | None = None, workers: int | None = None, force: bool = False,
+        out_root=OUT, zones: bool = True) -> pd.DataFrame:
+    """Run many areas in a process pool, skipping areas whose summary exists (unless ``force``). Returns a table
+    area / state / seconds / error and appends it to ``<out_root>/run_log.csv``. Why a pool: areas are independent
+    and each one uses one core for a few seconds to minutes."""
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    from ..resources import cpu_workers, detect_resources, limit_worker_threads
+
+    rows_by_area = area_rows(cfg)
+    todo, log = [], []
+    for a in aois:
+        a = int(a)
+        if not force and (out_dir(a, out_root) / f"aoi{a}_summary.json").exists():
+            log.append((a, "skipped (done)", None, ""))
+        elif a not in rows_by_area:
+            log.append((a, "failed", None, "area has no buyer polygons"))
+        else:
+            todo.append(a)
+    # largest areas first, so the pool does not end waiting on one big area started last
+    todo.sort(key=lambda a: -len(rows_by_area[a]))
+    n = workers or cpu_workers(detect_resources(), mem_per_worker_bytes=1024**3)
+    n = max(1, min(n, len(todo))) if todo else 1
+    if todo:
+        jobs = [(a, cfg, ref_day, str(out_root), rows_by_area[a], zones) for a in todo]
+        if n == 1:
+            for j in jobs:
+                log.append(_worker(j))
+                print(*log[-1][:3], flush=True)
+        else:
+            with ProcessPoolExecutor(max_workers=n, initializer=limit_worker_threads, initargs=(1,)) as ex:
+                futs = [ex.submit(_worker, j) for j in jobs]
+                for f in as_completed(futs):
+                    log.append(f.result())
+                    print(*log[-1][:3], (log[-1][3].splitlines() or [""])[0], flush=True)
+    t = pd.DataFrame(log, columns=["aoi", "state", "seconds", "error"])
+    Path(out_root).mkdir(parents=True, exist_ok=True)
+    lp = Path(out_root) / "run_log.csv"
+    t.assign(logged=pd.Timestamp.now().isoformat(timespec="seconds")).to_csv(lp, mode="a", header=not lp.exists(),
+                                                                             index=False)
+    return t
+
+
+def merge(out_root=OUT) -> dict:
+    """Join every finished area into ``harvest_status_all.gpkg`` and ``harvest_status_all.shp`` (column ``aoi`` =
+    internal area id added) and write ``acres_by_area.csv``. Why: the buyer receives one layer, and the per-area
+    table lets anyone check totals area by area."""
+    import geopandas as gpd
+
+    parts, table = [], []
+    for s in sorted(Path(out_root).glob("aoi*/aoi*_summary.json")):
+        sm = json.loads(s.read_text())
+        g = gpd.read_file(s.parent / f"aoi{sm['aoi']}_harvest_status.gpkg")
+        g.insert(0, "aoi", int(sm["aoi"]))
+        parts.append(g)
+        table.append({k: sm.get(k) for k in ("aoi", "img_date", "polygons_in", "polygons_cut", "polygons_out",
+                                             "acres_in", "acres_standing", "acres_harvested")})
+    if not parts:
+        raise FileNotFoundError(f"no finished area under {out_root}")
+    allg = gpd.GeoDataFrame(pd.concat(parts, ignore_index=True), crs=DELIVERY_CRS)
+    out = Path(out_root)
+    allg.to_file(out / "harvest_status_all.gpkg", driver="GPKG", engine="pyogrio")
+    allg.to_file(out / "harvest_status_all.shp", engine="pyogrio")
+    t = pd.DataFrame(table).sort_values("aoi")
+    t.to_csv(out / "acres_by_area.csv", index=False)
+    return {"areas": len(t), "polygons": int(len(allg)), "acres_standing": round(float(t.acres_standing.sum()), 3),
+            "acres_harvested": round(float(t.acres_harvested.sum()), 3)}
+
+
+# ----------------------------------------------------------------------------------------------- validation
+def field_labels(parts: pd.DataFrame) -> pd.DataFrame:
+    """Per ``field_id``: acres labelled standing / harvested over its parts, the majority label and whether the
+    field is mixed. Why: image zones split one field into several parts, so a field-level truth is compared on
+    acres, not part by part."""
+    t = parts.dropna(subset=["field_id"]).assign(label=lambda x: x["label"].fillna("standing"))
+    ac = t.pivot_table(index="field_id", columns="label", values="area_ac", aggfunc="sum", fill_value=0.0)
+    ac = ac.reindex(columns=["standing", "harvested"], fill_value=0.0)
+    out = pd.DataFrame({"ac_standing": ac["standing"], "ac_harvested": ac["harvested"]})
+    out["major"] = np.where(out["ac_harvested"] > out["ac_standing"], "harvested", "standing")
+    out["mixed"] = (out["ac_standing"] > 0) & (out["ac_harvested"] > 0)
+    out["n_parts"] = t.groupby("field_id").size()
+    return out
+
+
+def check(aoi: int, truth, hand_set=(), from_date: str = "2026-10-01", out_root=OUT, baseline=None) -> dict:
+    """Compare labels with an accepted field layer (``field_id`` + ``status``), for validation only. Why separate:
+    the truth is never read by the labelling, only here, afterwards.
+
+    Reports the 2x2 table per field (majority label by acres) and in acres (each part's acres under its own
+    label), the agreement, and every field that disagrees or is mixed, with each part's NDVI views from
+    ``from_date``. ``hand_set`` = field ids (or id suffixes) whose truth was set by hand. ``baseline`` = another
+    output root of the same area (e.g. a run without zones): fields whose label changed against it are listed."""
+    import geopandas as gpd
+
+    p = pd.read_parquet(out_dir(aoi, out_root) / f"aoi{int(aoi)}_parts.parquet")
+    tr = gpd.read_file(truth)[["field_id", "status"]].rename(columns={"status": "truth"}).set_index("field_id")
+    f = field_labels(p).join(tr, how="inner")
+    j = p.merge(tr.reset_index(), on="field_id", how="inner")
+    tab_n = pd.crosstab(f["truth"], f["major"], margins=True)
+    tab_ac = pd.crosstab(j["truth"], j["label"], values=j["area_ac"], aggfunc="sum", margins=True).round(3)
+    agree = f["truth"] == f["major"]
+    ac_agree = float(j.loc[j["truth"] == j["label"], "area_ac"].sum() / j["area_ac"].sum())
+    changed = []
+    if baseline is not None:
+        b = field_labels(pd.read_parquet(out_dir(aoi, baseline) / f"aoi{int(aoi)}_parts.parquet"))
+        both = f.join(b[["major", "mixed"]], rsuffix="_base", how="inner")
+        for fid, r in both[(both["major"] != both["major_base"]) | (both["mixed"] != both["mixed_base"])].iterrows():
+            changed.append({"field_id": fid, "truth": r.truth, "before": r.major_base, "now": r.major,
+                            "mixed_now": bool(r.mixed), "ac_standing": round(r.ac_standing, 3),
+                            "ac_harvested": round(r.ac_harvested, 3)})
+    bad = []
+    for fid in f.index[~agree | f["mixed"]]:
+        for r in j[j["field_id"] == fid].itertuples():
+            views = [(d, v) for d, v in zip(r.ndvi_dates, r.ndvi) if d >= from_date]
+            bad.append({"field_id": fid, "src_row": int(r.src_row), "part": int(r.part), "zone": int(r.zone),
+                        "area_ac": round(r.area_ac, 3), "label": r.label, "rule_status": r.rule_status,
+                        "truth": r.truth, "drop_share": None if not np.isfinite(r.drop_share) else round(float(r.drop_share), 3),
+                        "hand_set": any(str(fid).endswith(h) for h in hand_set), "review": r.review,
+                        "ndvi_from": " ".join(f"{d[5:]}:{v:.2f}" for d, v in views)})
+    return {"fields_joined": int(len(f)), "truth_fields": int(len(tr)), "parts_joined": int(len(j)),
+            "parts_without_field": int(p["field_id"].isna().sum()), "fields_mixed": int(f["mixed"].sum()),
+            "agreement_fields_pct": round(100 * float(agree.mean()), 2), "fields_agree": int(agree.sum()),
+            "agreement_acres_pct": round(100 * ac_agree, 2),
+            "table_fields": tab_n.to_string(), "table_acres": tab_ac.to_string(), "disagree_or_mixed": bad,
+            "changed_vs_baseline": changed}
+
+
+def pieces_ndvi(aoi: int, cfg: dict, dates, min_acres: float = 5.0, out_root=OUT) -> pd.DataFrame:
+    """For every buyer polygon of at least ``min_acres``: its delivered pieces with label, acres, the number of image
+    zones its parts made, and each piece's median NDVI (clear pixels, centre inside) on ``dates``. Why: the large
+    polygons are where zones cut; the reviewer checks those first, and the NDVI of each piece on the last clear
+    dates shows whether the cut is real."""
+    import geopandas as gpd
+    import rasterio
+
+    d = out_dir(aoi, out_root)
+    res = gpd.read_file(d / f"aoi{int(aoi)}_harvest_status.gpkg").to_crs(METRIC_CRS)
+    parts = pd.read_parquet(d / f"aoi{int(aoi)}_parts.parquet", columns=["src_row", "zone"])
+    tot = res.groupby("src_row")["area_ac"].sum()
+    big = tot.index[tot >= min_acres]
+    sel = res[res["src_row"].isin(big)].reset_index(drop=True)
+    want = {pd.Timestamp(x) for x in dates}
+    files = [(t, p) for t, p in image_dates(aoi, cfg.get("images") or DEFAULT_IMAGES, str(min(want).date()),
+                                            str(max(want).date())) if t in want]
+    with rasterio.open(files[0][1]) as src:
+        lab = label_image(sel, src.transform, (src.height, src.width)).ravel()
+    ids = np.flatnonzero(lab > 0)
+    _, dd, nd, cl, _ = read_series(files, ids)
+    table = sel[["src_row", "status", "area_ac"]].copy()
+    table.insert(1, "polygon_ac", table["src_row"].map(tot).round(3))
+    table.insert(2, "zones", table["src_row"].map(parts[parts["zone"] > 0].groupby("src_row").size()).fillna(0)
+                 .astype(int))
+    for k, t in enumerate(dd):
+        v = pd.Series(np.where(cl[k], nd[k], np.nan)).groupby(lab[ids]).median()
+        table[f"n_{t:%m%d}"] = (table.index + 1).map(v).astype(float).round(3)
+    missing = sorted(want - set(dd))
+    if missing:
+        warnings.warn(f"no image on {[str(m.date()) for m in missing]}")
+    return table.sort_values(["polygon_ac", "src_row", "status"], ascending=[False, True, False])
+
+
+# ----------------------------------------------------------------------------------------------- CLI
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("step", choices=["run", "merge", "check", "pieces", "quicklook"])
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="local JSON config with the input paths")
+    ap.add_argument("--aois", nargs="*", help="run: area ids, or 'all'")
+    ap.add_argument("--aoi", type=int, help="check: the area")
+    ap.add_argument("--ref-day", help="run: reference day YYYY-MM-DD (default: chosen per area)")
+    ap.add_argument("--workers", type=int, help="run: worker processes (default: from the machine)")
+    ap.add_argument("--force", action="store_true", help="run: redo areas already done")
+    ap.add_argument("--no-zones", action="store_true", help="run: do not divide large parts into image zones")
+    ap.add_argument("--truth", help="check: accepted field layer with field_id + status")
+    ap.add_argument("--hand-set", nargs="*", default=[], help="check: field ids (or suffixes) set by hand in the truth")
+    ap.add_argument("--out", default=str(OUT), help="output root")
+    ap.add_argument("--baseline", help="check: output root of another run of the same area to compare with")
+    ap.add_argument("--dates", nargs="*", default=[], help="pieces: image dates YYYY-MM-DD")
+    ap.add_argument("--min-acres", type=float, default=5.0, help="pieces: smallest buyer polygon to list")
+    a = ap.parse_args(argv)
+    if a.step == "run":
+        cfg = load_config(a.config)
+        aois = sorted(area_rows(cfg)) if a.aois in (None, ["all"]) else [int(x) for x in a.aois]
+        t = run(aois, cfg, a.ref_day, a.workers, a.force, a.out, zones=not a.no_zones)
+        print(t.drop(columns="error").to_string(index=False))
+        for r in t[t.state == "failed"].itertuples():
+            print(f"area {r.aoi} failed: {r.error}")
+        for x in aois:
+            s = out_dir(x, a.out) / f"aoi{x}_summary.json"
+            if len(aois) <= 5 and s.exists():
+                print(s.read_text())
+    elif a.step == "quicklook":
+        for o in quicklook(a.aoi, a.dates, a.out):
+            print(o)
+    elif a.step == "merge":
+        print(json.dumps(merge(a.out), indent=1))
+    elif a.step == "pieces":
+        if a.aoi is None:
+            ap.error("pieces needs --aoi")
+        with pd.option_context("display.width", 250, "display.max_rows", 500):
+            print(pieces_ndvi(a.aoi, load_config(a.config), a.dates, a.min_acres, a.out).to_string(index=False))
+    else:
+        if a.aoi is None or not a.truth:
+            ap.error("check needs --aoi and --truth")
+        r = check(a.aoi, a.truth, a.hand_set, out_root=a.out, baseline=a.baseline)
+        bad, changed = r.pop("disagree_or_mixed"), r.pop("changed_vs_baseline")
+        print(r.pop("table_fields"))
+        print(r.pop("table_acres"))
+        print(json.dumps(r, indent=1))
+        if bad:
+            print(pd.DataFrame(bad).to_string(index=False))
+        if a.baseline:
+            print("fields changed against the baseline:", len(changed))
+            if changed:
+                print(pd.DataFrame(changed).to_string(index=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
