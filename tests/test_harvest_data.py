@@ -64,3 +64,18 @@ def test_clear_share(tmp_path):
         ds.write(cl, 2)
         ds.descriptions = ("B8", "clear")
     assert abs(hd.clear_share(p) - 2 / 3) < 1e-9
+
+
+def test_qc_layer_for_finds_by_aoi_id_in_any_set_folder():
+    names = ["first_set/aoi1/aoi1_fields_qc.gpkg", "first_set/aoi11/aoi11_fields_qc.gpkg",
+             "second_set/b2_aoi233/b2_aoi233_fields_qc.gpkg", "third_set/x/b2_aoi5/b2_aoi5_fields_qc.gpkg"]
+    assert hd.qc_layer_for("aoi1", names) == names[0]
+    assert hd.qc_layer_for("b2_aoi233", names) == names[2]
+    assert hd.qc_layer_for("b2_aoi5", names) == names[3]
+    assert hd.qc_layer_for("aoi2", names) is None
+
+
+def test_minimum_paths_use_the_config_outline_name(tmp_path):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "aoi9_monsoon2026.yaml").write_text("aoi: {key: aoi9, path: data/aoi/outline_x.gpkg}\n")
+    assert hd.minimum_paths(9, tmp_path) == ["processed/aoi9/monsoon2026/grid/grid_def.json", "data/aoi/outline_x.gpkg"]

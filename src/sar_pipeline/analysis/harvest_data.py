@@ -158,9 +158,13 @@ def _download(bucket, name: str, dest: Path) -> None:
     tmp.replace(dest)
 
 
-def minimum_paths(aoi: int) -> list[str]:
-    """Project-relative files direct_fetch needs besides the config: grid definition and AOI outline."""
-    return [f"processed/aoi{aoi}/monsoon2026/grid/grid_def.json", f"data/aoi/aoi_{aoi}.gpkg"]
+def minimum_paths(aoi: int, root: Path = ROOT) -> list[str]:
+    """Project-relative files direct_fetch needs besides the config: grid definition and AOI outline. The outline path is
+    read from the AOI's config because its name is zero-padded for small ids."""
+    import yaml
+
+    cfg = yaml.safe_load((root / "config" / f"aoi{aoi}_monsoon2026.yaml").read_text())
+    return [f"processed/aoi{aoi}/monsoon2026/grid/grid_def.json", str(cfg["aoi"]["path"])]
 
 
 def ensure_minimum(aoi: int, bucket, lookup: dict, root: Path = ROOT) -> list[str]:
@@ -295,17 +299,34 @@ def run(aois, workers: int = 7, plan_only: bool = False, threads: int = 8, retry
 
 
 # ----------------------------------------------------------------------------------------------- field layers
-def restore_qc_layers(prefix: str, dest: Path, threads: int = 16, suffix: str = "_fields_qc.gpkg") -> dict:
+def qc_layer_for(aoi_id: str, rel_names) -> str | None:
+    """The relative object name ``<set folder>/<aoi_id>/<aoi_id>_fields_qc.gpkg`` among ``rel_names``, or None.
+    Why: layers are named by the AOI's ``aoi_id`` (not its internal number) and sit in set folders whose names vary."""
+    for n in rel_names:
+        parts = n.split("/")
+        if len(parts) >= 2 and parts[-1] == f"{aoi_id}_fields_qc.gpkg" and parts[-2] == aoi_id:
+            return n
+    return None
+
+
+def restore_qc_layers(prefix: str, dest: Path, threads: int = 16, suffix: str = "_fields_qc.gpkg",
+                      aoi_ids=None) -> dict:
     """Downloads every ``*suffix`` object under ``<base>/<prefix>/`` to ``dest`` keeping its sub-folders; a file already
     there with the same size is skipped. Why: the reviewed field layers are needed next to the new images."""
     bucket, base, _ = bucket_info()
     root = f"{base}/{prefix.strip('/')}/"
     rows = [(b.name[len(root):], b.size, b.name) for b in bucket.list_blobs(prefix=root) if b.name.endswith(suffix)]
+    missing = []
+    if aoi_ids is not None:                    # only the layers of these AOIs, found by aoi_id
+        by = {r[0]: r for r in rows}
+        pick = {i: qc_layer_for(i, by) for i in aoi_ids}
+        missing = [i for i, n in pick.items() if n is None]
+        rows = [by[n] for n in pick.values() if n is not None]
     todo = [(r, s, n) for r, s, n in rows if not ((dest / r).is_file() and (dest / r).stat().st_size == s)]
     with ThreadPoolExecutor(threads) as ex:
         list(ex.map(lambda t: _download(bucket, t[2], dest / t[0]), todo))
     return {"in_bucket": len(rows), "downloaded": len(todo), "mb": round(sum(t[1] for t in todo) / 1e6, 1),
-            "names": [r for r, _, _ in rows]}
+            "names": [r for r, _, _ in rows], "missing_aoi_ids": missing}
 
 
 # ----------------------------------------------------------------------------------------------- inventory
@@ -423,11 +444,16 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     if a.what == "qc-layers":
         dest = Path(a.dest) if a.dest else ROOT / "processed" / "_batch" / "s2_2026" / a.prefix.strip("/").rsplit("/", 1)[-1]
-        r = restore_qc_layers(a.prefix, dest, suffix=a.suffix)
+        ids_ = None
+        if a.aois:
+            import pandas as pd
+
+            t = pd.read_csv(a.aois)
+            if a.only:
+                t = t[t["internal"].isin(a.only)]
+            ids_ = [str(x) for x in t["aoi_id"]]
+        r = restore_qc_layers(a.prefix, dest, suffix=a.suffix, aoi_ids=ids_)
         print(json.dumps({k: v for k, v in r.items() if k != "names"}))
-        if a.aois and not a.only:
-            have = {int(m.group(1)) for n in r["names"] if (m := re.search(r"aoi(\d+)_fields_qc", n))}
-            print("AOIs of the list without a layer:", sorted(set(read_aois(a.aois)) - have))
         return 0
     ids = a.only or read_aois(a.aois)
     if a.what == "inventory":
