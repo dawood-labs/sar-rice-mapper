@@ -25,6 +25,14 @@ mixed ones. So (project owner's decisions, kept as they are):
    the provisional pixel map only draws outlines. ``--no-zones`` switches this off.
 6. A buyer polygon that is a single part has nobody to inherit a label from, so it is judged on whatever pixels it
    has (at least one); parts with siblings need MIN_PART_PIXELS pixels, else they inherit.
+7. Clear views come from the project's haze-tested mask (``ndvi_5day.clear_mask`` with the options of
+   ``mask_experiment.VARIANTS[crop_stage.VARIANT]``, see :func:`project_clear`), for every pixel, every date and the
+   reference day; Cloud Score+ alone let a thin-cirrus scene read as a harvest (audit, 28 Nov 2026).
+8. Every polygon was standing rice on MAP_DATE. So (owner, 28 Nov 2026): a curve whose maximum lies before its
+   lowest view before MAP_DATE belongs to an earlier crop first and is judged from that bare field on
+   (TRIM_EARLIER_PEAK); a part the rule calls standing that fell below its own cut level on two consecutive views
+   after MAP_DATE, having stood at its canopy level before, was cut and is green again: harvested (EARLIER_CUT,
+   EARLIER_CUT_AFTER_CANOPY). Two review flags (labels unchanged) mark possible water and possible trees.
 
 Inputs (paths come from a small local JSON file, default ``secrets/harvest_status_local.json``, never from this file,
 because they contain private names)::
@@ -114,7 +122,9 @@ ZONE_MIN_PART_ACRES = 1.0
 #: the neighbouring zone it shares most pixel edges with.
 ZONE_MIN_ACRES = 0.25
 ZONE_MIN_PIXELS = int(round(ZONE_MIN_ACRES * ACRE / 100.0))
-#: ``clear`` band value (cloud score x 100) from which a pixel counts as clear.
+#: ``clear`` band value (cloud score x 100) used only by the quick-look pictures. The status itself uses the project's
+#: haze-tested mask (:func:`project_clear`), NOT this value alone: a thin-cirrus scene scored 80-90 by Cloud Score+
+#: passed it and read as a harvest (audit, 28 Nov 2026, area 1 on 20 Nov).
 CLEAR_MIN = 60
 #: A part whose ``drop_share`` lies within this fraction of CUT_SHARE (either side) is "close to the cut level".
 CLOSE_BAND = 0.4
@@ -455,14 +465,52 @@ def image_dates(aoi: int, folder=DEFAULT_IMAGES, start: str = SERIES_START, end:
     return sorted(rows)
 
 
+def mask_options() -> dict:
+    """The options of the project's ground-checked clear mask: ``mask_experiment.VARIANTS[crop_stage.VARIANT]``, the
+    mask the accepted pilot run read its series with (``ndvi_5day.read_dates``). Why not ``read_dates`` itself: it
+    locates and syncs the pipeline's per-area folders (``pixel_report.locate`` / ``sync_s2``), which the buyer's areas
+    do not all have; the mask functions it calls work on band arrays and are reused here unchanged."""
+    from .crop_stage import VARIANT
+    from .mask_experiment import VARIANTS
+
+    opt = dict(VARIANTS[VARIANT])
+    if opt.get("cs_relative"):
+        raise NotImplementedError("a per-pixel Cloud Score+ limit (cs_relative) needs a first pass over all dates")
+    return opt
+
+
+def project_clear(bands: dict, opt: dict | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(data, ndvi, ok)`` of one image with the project's mask, exactly as ``ndvi_5day.read_dates`` builds them for
+    one date: ``ndvi_5day.data_mask`` (data present; B8 = 0 over water kept as NDVI -1 when ``b8_zero_water``),
+    ``ndvi_5day.cloud_score_missing`` (a date without Cloud Score+ is judged without it when ``cs_missing_unknown``)
+    and ``ndvi_5day.clear_mask`` (QA60 cloud bits, Cloud Score+ limit with dark water / wet soil kept, and the blue-band
+    haze test). ``bands``: arrays B2, B3, B4, B8, QA60, clear (float)."""
+    from . import ndvi_5day as nd
+
+    opt = opt or mask_options()
+    bits = (1 << 10) | (1 << 11) if opt.get("qa60_mode", nd.QA60_MODE) == "both" else (1 << 10)
+    b2, b3, b4, b8, qa, cs = (bands[k] for k in ("B2", "B3", "B4", "B8", "QA60", "clear"))
+    data = nd.data_mask(b3, b4, b8, opt.get("b8_zero_water", False))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ndvi = np.where(data, (b8 - b4) / (b8 + b4), np.nan)
+    cs_min = opt.get("cs_min")
+    if opt.get("cs_missing_unknown") and nd.cloud_score_missing(cs, data):
+        cs_min = None
+    ok = nd.clear_mask(data, qa, cs, b8, ndvi, cs_min, bits, opt.get("keep_dark", False), opt.get("drop_haze", False),
+                       b2, b4)
+    return data, ndvi, ok
+
+
 def read_series(files, pixel_ids=None):
-    """Read B4, B8 and ``clear`` of every image once. Returns ``(grid, dates, ndvi, clear, clear_share)``:
-    ``ndvi`` / ``clear`` are (n_dates, n_pixels) for ``pixel_ids`` (all pixels when None), ``clear_share`` = share of
-    the valid pixels among ``pixel_ids`` (the buyer polygons' pixels; the whole image when None) that are clear,
-    for choosing the reference day. Fails when the images do not share one
-    grid. Why keep only the used pixels: memory stays small however many dates an area has."""
+    """Read every image once and apply the project mask (:func:`project_clear`). Returns ``(grid, dates, ndvi, clear,
+    clear_share)``: ``ndvi`` / ``clear`` are (n_dates, n_pixels) for ``pixel_ids`` (all pixels when None),
+    ``clear_share`` = share of the pixels with data among ``pixel_ids`` (the buyer polygons' pixels; the whole image
+    when None) that the mask keeps, for choosing the reference day. Fails when the images do not share one grid. Why
+    keep only the used pixels: memory stays small however many dates an area has."""
     import rasterio
 
+    opt = mask_options()
+    need = ("B2", "B3", "B4", "B8", "QA60", "clear")
     grid, dates, nd, cl, share = None, [], [], [], []
     for d, p in files:
         with rasterio.open(p) as src:
@@ -473,14 +521,11 @@ def read_series(files, pixel_ids=None):
                 raise ValueError(f"{p.name}: grid {g} differs from the first image's {grid['key']}")
             names = list(src.descriptions)
             try:
-                bands = [names.index(b) + 1 for b in ("B4", "B8", "clear")]
+                idx = [names.index(b) + 1 for b in need]
             except ValueError as e:
-                raise ValueError(f"{p.name}: band descriptions {names} lack B4 / B8 / clear") from e
-            b4, b8, c = (a.astype("float32") for a in src.read(bands))
-        valid = ((b4 > 0) & (b8 > 0)).ravel()
-        clear = valid & (c.ravel() >= CLEAR_MIN)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            ndvi = ((b8 - b4) / (b8 + b4)).ravel()
+                raise ValueError(f"{p.name}: band descriptions {names} lack one of {need}") from e
+            bands = dict(zip(need, src.read(idx).astype("float32")))
+        valid, ndvi, clear = (a.ravel() for a in project_clear(bands, opt))
         if pixel_ids is not None:
             ndvi, clear, valid = ndvi[pixel_ids], clear[pixel_ids], valid[pixel_ids]
         nv = int(valid.sum())
@@ -749,10 +794,18 @@ MAP_DATE = "2026-10-01"
 REVIEW_TRIMMED = "earlier crop in the series: curve from the bare field"
 
 
+def earlier_peak(vals, dates, before: str = MAP_DATE) -> bool:
+    """True when the curve's highest view lies before its lowest view before ``before`` (MAP_DATE): the peak belongs
+    to an earlier crop (for example a dry-season crop green in March, on its 1st, 2nd or 3rd view), and the rice of
+    the map date grew after that bare field. Such a curve is judged from the bare field on (TRIM_EARLIER_PEAK)."""
+    v = np.asarray(vals, float)
+    early = np.flatnonzero(np.asarray(dates, dtype=str) < before)
+    return len(v) >= 6 and len(early) > 0 and int(np.argmax(v)) < int(early[np.argmin(v[early])])
+
+
 def first_view_peak(vals) -> bool:
-    """True when :func:`crop_stage.ndvi_harvest` gives up because the curve's highest view is its first one (enough
-    views otherwise). Why: with the series starting in March this is a dry-season crop green in early March, higher
-    than the monsoon rice that follows; the rule then sees no rise at all."""
+    """True when the curve's highest view is its first one (enough views otherwise): the narrower trim condition of
+    the older runs (TRIM_EARLIER_PEAK off), kept to reproduce them."""
     v = np.asarray(vals, float)
     return len(v) >= 6 and int(np.argmax(v)) == 0
 
@@ -769,6 +822,64 @@ def trimmed_status(days, vals, dates, before: str = MAP_DATE) -> tuple[dict, str
         return {"status": "no data", "harvest_from": np.nan, "harvest_to": np.nan, "drop_share": np.nan}, None
     k = int(early[np.argmin(v[early])])
     return field_status(np.asarray(days, float)[k:], v[k:]), str(dd[k])
+
+
+#: Relabel a standing part harvested when it was below its own cut level on two consecutive clear views after
+#: MAP_DATE (switch; CLI ``--no-earlier-cut``). Why (audit, 28 Nov 2026, area 70): a field cut in October that is
+#: green again in November is a new crop or regrowth; the rice the buyer mapped on the map date is harvested.
+EARLIER_CUT = True
+REVIEW_EARLIER_CUT = "cut earlier, green again (regrowth or new crop)"
+#: The rule (owner, 28 Nov 2026): a part's curve starts at its lowest view before MAP_DATE whenever the series
+#: maximum lies before that view, i.e. the highest greenness belongs to an earlier crop (area 1: 1,508 parts, 927 ac,
+#: had their March peak on the 2nd or 3rd view, which left the rule a rise of ~0.01 and called them harvested).
+#: False reproduces the older runs (trim only when the rule found nothing and the maximum was the first view;
+#: CLI ``--no-trim-earlier-peak``).
+TRIM_EARLIER_PEAK = True
+#: The rule (owner, 28 Nov 2026): the two low views of an earlier cut must follow a view at or above the curve's
+#: canopy level, i.e. the crop had stood before it fell; without it a crop still growing in early October counted as
+#: cut (pilot: 8 fields, 7.7 ac, all on 3 Oct at 0.4-0.6 on their way to 0.8). CLI ``--no-canopy-guard``.
+EARLIER_CUT_AFTER_CANOPY = True
+REVIEW_WATER = "very low greenness on the image date: may be water"
+REVIEW_TREES = "green all season: may be trees"
+#: NDVI below which a view on the reference day is "very low greenness" (owner's audit definition, 28 Nov 2026).
+WATER_NDVI = 0.2
+
+
+def cut_level(days, vals) -> dict | None:
+    """The levels :func:`crop_stage.field_status` judges a curve by: ``canopy``, ``rise``, ``now``, the cut level
+    ``cut = canopy - CUT_SHARE * rise`` and ``drop_share``; None when the rule has no answer for the curve. Why here:
+    the earlier-cut step must compare older views with the SAME cut level, and ``field_status`` does not return it.
+    These lines restate ``field_status``'s own definitions; :func:`run_area` checks on every part that the
+    ``drop_share`` computed here equals the rule's, so a change in ``crop_stage`` fails loudly instead of drifting."""
+    from .crop_stage import ndvi_harvest
+
+    days, v = np.asarray(days, float), np.asarray(vals, float)
+    g = ndvi_harvest(days, v)
+    if g is None or len(v) <= LAST_VIEWS:
+        return None
+    ipk = int(np.argmax(v))
+    empty = float(np.min(v[:ipk])) if ipk else float(np.min(v))
+    rise = float(v[ipk]) - empty
+    body = (days >= g[0]) & (np.arange(len(v)) < len(v) - LAST_VIEWS) & (v >= empty + rise / 2)
+    canopy = float(np.median(v[body])) if body.any() else float(v[ipk])
+    now = float(np.median(v[-LAST_VIEWS:]))
+    if rise > 0 and (v[-2] - v[-1]) / rise > CUT_SHARE:
+        now = min(now, float(v[-1]))
+    return {"canopy": canopy, "rise": rise, "now": now, "cut": canopy - CUT_SHARE * rise,
+            "drop_share": (canopy - now) / rise if rise > 0 else np.nan}
+
+
+def earlier_cut(vals, dates, cut: float, after: str = MAP_DATE, canopy: float | None = None) -> str | None:
+    """Date of the first of two CONSECUTIVE clear views after ``after`` that both lie below ``cut``, else None. Why
+    two: one low view can be haze the mask missed; two in a row is the bare field. A harvest cannot be undone, so a
+    part that was this low after the map date is harvested even if it is green again now."""
+    v = np.asarray(vals, float)
+    dd = np.asarray(dates, dtype=str)
+    idx = np.flatnonzero(dd > after)
+    for a, b in zip(idx[:-1], idx[1:]):
+        if v[a] < cut and v[b] < cut and (canopy is None or bool((v[:a] >= canopy).any())):
+            return str(dd[a])
+    return None
 
 
 def close_to_cut(drop_share) -> bool:
@@ -913,7 +1024,8 @@ def out_dir(aoi: int, out_root=OUT) -> Path:
     return Path(out_root) / f"aoi{int(aoi)}"
 
 
-def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows=None, zones: bool = True) -> dict:
+def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows=None, zones: bool = True,
+             earlier: bool | None = None, switches: dict | None = None) -> dict:
     """Label every buyer polygon of one area and write the outputs; returns the summary. Steps: parts from the
     field layer -> one label image -> every image read once (all pixels of all parts) -> reference day -> image
     zones inside large parts (``zones``) -> part curves -> rule per part -> no-data parts inherit -> polygons
@@ -988,12 +1100,18 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
     pix_all = np.pad(pix_all, (0, len(parts) - len(pix_all)))
 
     status, drop, vdates, vvals = [], [], [], []
+    earlier_cut_on = EARLIER_CUT if earlier is None else bool(earlier)
+    sw = switches or {}
+    trim_peak_on = bool(sw.get("trim_earlier_peak", TRIM_EARLIER_PEAK))
+    after_canopy_on = bool(sw.get("canopy_guard", EARLIER_CUT_AFTER_CANOPY))
     few = np.zeros(len(parts), dtype=bool)
     # a polygon that is one part has nobody to inherit from: it is judged on whatever pixels it has (at least one)
     lone = parts.groupby("src_row")["part"].transform("size").to_numpy() == 1
     causes = []
     trimmed = np.zeros(len(parts), dtype=bool)
     trim_date = [None] * len(parts)
+    cut_from = [None] * len(parts)                 # first low view of an earlier cut (relabelled parts)
+    flags = [[] for _ in range(len(parts))]
     for i in range(len(parts)):
         ok = (sh[i] >= MIN_CLEAR_SHARE) & np.isfinite(med[i])
         vdates.append([str(x.date()) for x in dates[ok]])
@@ -1004,12 +1122,32 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
             causes.append("no pixel" if pix_all[i] == 0 else f"fewer than {MIN_PART_PIXELS} pixels")
         else:
             r = field_status(days[ok], med[i][ok])
-            if r["status"] not in CODE and first_view_peak(med[i][ok]):
+            if (earlier_peak(med[i][ok], vdates[i]) if trim_peak_on
+                    else r["status"] not in CODE and first_view_peak(med[i][ok])):
                 r2, td = trimmed_status(days[ok], med[i][ok], vdates[i])
-                trimmed[i], trim_date[i] = True, td
-                if r2["status"] in CODE:
-                    r = r2
+                if r2["status"] in CODE or r["status"] not in CODE:   # the trimmed curve decides (or nothing does)
+                    trimmed[i], trim_date[i] = True, td
+                    if r2["status"] in CODE:
+                        r = r2
             causes.append(no_data_cause(med[i][ok], vdates[i]) if r["status"] not in CODE else "")
+            if r["status"] in CODE:
+                # the curve the rule decided on (from the trim date for a trimmed part) and its own cut level
+                k0 = vdates[i].index(trim_date[i]) if trimmed[i] else 0
+                cv, cd = med[i][ok][k0:], vdates[i][k0:]
+                lv = cut_level(days[ok][k0:], cv)
+                if lv is None or not np.isclose(lv["drop_share"], r["drop_share"], equal_nan=True, rtol=0, atol=1e-9):
+                    raise RuntimeError(f"cut_level disagrees with crop_stage.field_status on part {i}")
+                if r["status"] == "standing" and earlier_cut_on:
+                    cut_from[i] = earlier_cut(cv, cd, lv["cut"], canopy=lv["canopy"] if after_canopy_on else None)
+                    if cut_from[i]:
+                        r = {**r, "status": "harvested"}
+                        flags[i].append(REVIEW_EARLIER_CUT)
+                if r["status"] == "standing":
+                    allv = med[i][ok]
+                    half = (np.min(allv) + np.max(allv)) / 2
+                    late = allv[np.asarray(vdates[i]) > MAP_DATE]
+                    if vdates[i][-1] == str(ref.date()) and allv[-1] < WATER_NDVI and (not len(late) or late.max() < half):
+                        flags[i].append(REVIEW_WATER)
         status.append(r["status"])
         drop.append(float(r["drop_share"]))
     parts["pixels"] = pix_all.astype(int)
@@ -1019,9 +1157,21 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
     parts["no_data_cause"] = causes
     parts["trimmed"] = trimmed
     parts["trim_date"] = trim_date
+    parts["earlier_cut_from"] = cut_from
     parts["drop_share"] = drop
     parts["ndvi_dates"] = vdates
     parts["ndvi"] = vvals
+
+    # "green all season": a standing part whose LOWEST clear view (March to the reference day, with dry-season views
+    # seen) stays above the half-way level between the area's typical bare level (median of all parts' lowest
+    # views) and the part's own peak.
+    lows = [min(v) for v in vvals if len(v)]
+    area_bare = float(np.median(lows)) if lows else np.nan
+    for i in range(len(parts)):
+        v = vvals[i]
+        if status[i] == "standing" and len(v) >= 6 and any(d < DRY_SEASON_END for d in vdates[i]):
+            if min(v) > (area_bare + max(v)) / 2:
+                flags[i].append(REVIEW_TREES)
 
     labels, notes = [None] * len(parts), [""] * len(parts)
     for src, grp in parts.groupby("src_row", sort=True):
@@ -1036,6 +1186,7 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
             extra.append(parts.at[i, "geom_note"])
         if trimmed[i] and status[i] in CODE:
             extra.append(REVIEW_TRIMMED)
+        extra += flags[i]
         if few[i]:
             extra.append(REVIEW_FEW_PIXELS)
         if close_to_cut(drop[i]):
@@ -1103,6 +1254,11 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
         "polygons_out_harvested": int((res.status == "harvested").sum()),
         "part_rule_status": {k: int(v) for k, v in pd.Series(status).value_counts().items()},
         "no_data_causes": {k: int(v) for k, v in pd.Series([c for c in causes if c]).value_counts().items()},
+        "switches": {"trim_earlier_peak": trim_peak_on, "canopy_guard": after_canopy_on},
+        "earlier_cut": {"on": earlier_cut_on, "parts": int(sum(c is not None for c in cut_from)),
+                        "acres": round(float(parts.loc[[c is not None for c in cut_from], "area_ac"].sum()), 3)},
+        "views_per_part": {"median": float(np.median(parts["n_views"])) if len(parts) else 0.0,
+                           "p10": float(np.percentile(parts["n_views"], 10)) if len(parts) else 0.0},
         "trimmed": {"parts": int(trimmed.sum()),
                     "acres": round(float(parts.loc[trimmed, "area_ac"].sum()), 3),
                     "status": {k: int(v) for k, v in pd.Series(np.array(status, dtype=object)[trimmed])
@@ -1226,16 +1382,16 @@ def quicklook(aoi: int, dates, out_root=OUT, images=DEFAULT_IMAGES, bands=("B5",
 def _worker(args):
     """Run one area inside a pool worker; a failure is returned, not raised. Why: one broken area must not stop
     a run over two hundred."""
-    aoi, cfg, ref_day, out_root, rows, zones = args
+    aoi, cfg, ref_day, out_root, rows, zones, earlier, switches = args
     try:
-        s = run_area(aoi, cfg, ref_day, out_root, rows, zones)
+        s = run_area(aoi, cfg, ref_day, out_root, rows, zones, earlier, switches)
         return aoi, "done", s.get("timing_s", {}).get("total_s"), ""
     except Exception as e:  # noqa: BLE001 - recorded and reported
         return aoi, "failed", None, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}"
 
 
 def run(aois, cfg: dict, ref_day: str | None = None, workers: int | None = None, force: bool = False,
-        out_root=OUT, zones: bool = True) -> pd.DataFrame:
+        out_root=OUT, zones: bool = True, earlier: bool | None = None, switches: dict | None = None) -> pd.DataFrame:
     """Run many areas in a process pool, skipping areas whose summary exists (unless ``force``). Returns a table
     area / state / seconds / error and appends it to ``<out_root>/run_log.csv``. Why a pool: areas are independent
     and each one uses one core for a few seconds to minutes."""
@@ -1258,7 +1414,7 @@ def run(aois, cfg: dict, ref_day: str | None = None, workers: int | None = None,
     n = workers or cpu_workers(detect_resources(), mem_per_worker_bytes=1024**3)
     n = max(1, min(n, len(todo))) if todo else 1
     if todo:
-        jobs = [(a, cfg, ref_day, str(out_root), rows_by_area[a], zones) for a in todo]
+        jobs = [(a, cfg, ref_day, str(out_root), rows_by_area[a], zones, earlier, switches) for a in todo]
         if n == 1:
             for j in jobs:
                 log.append(_worker(j))
@@ -1317,6 +1473,11 @@ def summarize(out_root=OUT) -> dict:
                      "acres_standing": sm["acres_standing"], "acres_harvested": sm["acres_harvested"],
                      "not_classified": sm["review_counts"].get(REVIEW_NO_VIEW, 0),
                      "zones_divided": sm["zones"]["parts_divided"],
+                     "earlier_cut_parts": (sm.get("earlier_cut") or {}).get("parts", 0),
+                     "earlier_cut_acres": (sm.get("earlier_cut") or {}).get("acres", 0.0),
+                     "trimmed_parts": (sm.get("trimmed") or {}).get("parts", 0),
+                     "trimmed_acres": (sm.get("trimmed") or {}).get("acres", 0.0),
+                     "views_median": (sm.get("views_per_part") or {}).get("median"),
                      "unsplit_exact": sm["delivered_unsplit"] == sm["delivered_unsplit_exact"]
                      == sm["delivered_unsplit_same_vertices"], "rows_ok": sm["delivered_all_rows_present"],
                      "single_part": sm["delivered_single_part"],
@@ -1348,6 +1509,10 @@ def summarize(out_root=OUT) -> dict:
             "single_part_all": bool(t.single_part.all()), "max_overlap_m2": float(t.max_overlap_m2.max()),
             "max_union_diff_m2": float(worst.max_union_diff_m2),
             "max_union_diff_at": [int(worst.aoi), worst.worst_src_row],
+            "earlier_cut": {"parts": int(t.earlier_cut_parts.sum()), "acres": round(float(t.earlier_cut_acres.sum()), 3),
+                            "top_areas": {int(r.aoi): [int(r.earlier_cut_parts), round(float(r.earlier_cut_acres), 1)]
+                                          for r in t.nlargest(10, "earlier_cut_acres").itertuples()}},
+            "views_median_of_area_medians": float(t.views_median.median()),
             "seconds_sum": round(float(t.seconds.sum()), 1), "seconds_max": float(t.seconds.max())}
 
 
@@ -1454,6 +1619,12 @@ def main(argv=None) -> int:
     ap.add_argument("--workers", type=int, help="run: worker processes (default: from the machine)")
     ap.add_argument("--force", action="store_true", help="run: redo areas already done")
     ap.add_argument("--no-zones", action="store_true", help="run: do not divide large parts into image zones")
+    ap.add_argument("--no-earlier-cut", action="store_true",
+                    help="run: do not relabel standing parts that were cut after the map date and are green again")
+    ap.add_argument("--no-trim-earlier-peak", action="store_true",
+                    help="run: trim only when the maximum is the first view and the rule found nothing (older runs)")
+    ap.add_argument("--no-canopy-guard", action="store_true",
+                    help="run: an earlier cut need not follow a view at the canopy level (older behaviour)")
     ap.add_argument("--truth", help="check: accepted field layer with field_id + status")
     ap.add_argument("--hand-set", nargs="*", default=[], help="check: field ids (or suffixes) set by hand in the truth")
     ap.add_argument("--out", default=str(OUT), help="output root")
@@ -1464,7 +1635,10 @@ def main(argv=None) -> int:
     if a.step == "run":
         cfg = load_config(a.config)
         aois = sorted(area_rows(cfg)) if a.aois in (None, ["all"]) else [int(x) for x in a.aois]
-        t = run(aois, cfg, a.ref_day, a.workers, a.force, a.out, zones=not a.no_zones)
+        t = run(aois, cfg, a.ref_day, a.workers, a.force, a.out, zones=not a.no_zones,
+                earlier=False if a.no_earlier_cut else None,
+                switches={k: False for k, off in (("trim_earlier_peak", a.no_trim_earlier_peak),
+                                                  ("canopy_guard", a.no_canopy_guard)) if off})
         print(t.drop(columns="error").to_string(index=False))
         for r in t[t.state == "failed"].itertuples():
             print(f"area {r.aoi} failed: {r.error}")

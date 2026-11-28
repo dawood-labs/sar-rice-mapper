@@ -82,7 +82,7 @@ def _write_scene(tmp_path, with_fields: bool = True) -> dict:
         b4 = np.full((H, W), 1000.0)
         b8 = b4 * (1 + nd) / (1 - nd)
         clear = np.where(cloud, 0, 100)
-        data = np.stack([b4, b4, b4, b4, b8, b4, b4, b4 * 0, b4 * 0 + 4, clear]).astype("uint16")
+        data = np.stack([b4 * 0.3, b4, b4, b4, b8, b4, b4, b4 * 0, b4 * 0 + 4, clear]).astype("uint16")
         with rasterio.open(folder / f"aoi{AOI}_{d:%Y-%m}_S2_{d:%Y-%m-%d}.tif", "w", driver="GTiff", width=W, height=H,
                            count=10, dtype="uint16", crs=f"EPSG:{hs.METRIC_CRS}", transform=tr, nodata=0) as dst:
             dst.write(data)
@@ -248,7 +248,7 @@ def _write_images(folder, paint, cloud=None):
             nd[lab == i + 1] = c[t]
         b4 = np.full((H, W), 1000.0)
         b8 = b4 * (1 + nd) / (1 - nd)
-        data = np.stack([b4, b4, b4, b4, b8, b4, b4, b4 * 0, b4 * 0 + 4, np.where(cl, 0, 100)]).astype("uint16")
+        data = np.stack([b4 * 0.3, b4, b4, b4, b8, b4, b4, b4 * 0, b4 * 0 + 4, np.where(cl, 0, 100)]).astype("uint16")
         with rasterio.open(folder / f"aoi{AOI}_{d:%Y-%m}_S2_{d:%Y-%m-%d}.tif", "w", driver="GTiff", width=W, height=H,
                            count=10, dtype="uint16", crs=f"EPSG:{hs.METRIC_CRS}", transform=tr, nodata=0) as dst:
             dst.write(data)
@@ -481,3 +481,68 @@ def test_earlier_crop_parts_are_labelled_from_the_bare_field(tmp_path, monkeypat
     assert not parts.loc[2, "trimmed"]                                       # its peak is not the first view
     rv = gpd.read_file(tmp_path / "out" / f"aoi{AOI}" / f"aoi{AOI}_parts.gpkg")
     assert {"trimmed", "trim_date"} <= set(rv.columns)
+
+
+# ------------------------------------------------------------------ project mask, earlier cut, cut level
+def test_project_mask_removes_a_hazy_canopy_and_keeps_dark_water():
+    shape = (1, 4)
+    b4 = np.array([[300.0, 300.0, 400.0, 300.0]])
+    b8 = np.array([[3000.0, 3000.0, 300.0, 0.0]])          # canopy, hazy canopy, dark wet soil, water (B8 = 0)
+    bands = {"B2": np.array([[300.0, 1200.0, 300.0, 200.0]]), "B3": np.full(shape, 400.0), "B4": b4, "B8": b8,
+             "QA60": np.zeros(shape), "clear": np.array([[90.0, 90.0, 10.0, 90.0]])}
+    data, ndvi, ok = hs.project_clear(bands)
+    assert ok.tolist() == [[True, False, True, True]]       # haze removed; dark kept despite a low cloud score
+    assert ndvi[0, 3] == -1.0 and data.all()
+
+
+def test_cut_level_matches_the_rule_and_earlier_cut_needs_two_low_views():
+    days = (DATES_MARCH - hs.DAY0).days.to_numpy().astype(float)
+    dates = [str(x.date()) for x in DATES_MARCH]
+    v = np.r_[np.full(10, 0.2), np.linspace(0.3, 0.8, 6), np.full(10, 0.8)]
+    lv = hs.cut_level(days, v)
+    assert np.isclose(lv["drop_share"], crop_stage.field_status(days, v)["drop_share"])
+    after = np.array(dates) > hs.MAP_DATE
+    w = v.copy()
+    w[np.flatnonzero(after)[1:3]] = 0.3                       # two consecutive bare views after the map date
+    assert hs.earlier_cut(w, dates, lv["cut"]) == dates[np.flatnonzero(after)[1]]
+    w1 = v.copy()
+    w1[np.flatnonzero(after)[1]] = 0.3                        # one low view only: haze, not a cut
+    assert hs.earlier_cut(w1, dates, lv["cut"]) is None
+    young = v.copy()                                          # still growing after the map date, never cut
+    young[: np.flatnonzero(after)[0] + 2] = np.linspace(0.2, 0.5, np.flatnonzero(after)[0] + 2)
+    assert hs.earlier_cut(young, dates, lv["cut"]) is not None                     # the rule as specified fires
+    assert hs.earlier_cut(young, dates, lv["cut"], canopy=lv["canopy"]) is None    # the canopy guard does not
+
+
+def test_a_dry_season_peak_on_the_second_or_third_view_is_trimmed():
+    days = (DATES_MARCH - hs.DAY0).days.to_numpy().astype(float)
+    dates = [str(x.date()) for x in DATES_MARCH]
+    for k in (1, 2):
+        v = _two_crops(True)
+        v[: k + 1] = 0.80
+        v[k] = 0.86                                           # the March peak on the 2nd / 3rd view
+        assert hs.earlier_peak(v, dates) and not hs.first_view_peak(v)
+        assert hs.trimmed_status(days, v, dates)[0]["status"] == "harvested"
+    assert not hs.earlier_peak(_two_crops(True)[::-1].copy() * 0 + np.linspace(0.2, 0.8, 26), dates)
+
+
+def test_a_young_crop_still_rising_in_october_is_not_relabelled(tmp_path, monkeypatch):
+    cfg = _write_zone_scene(tmp_path)
+    monkeypatch.setitem(globals(), "DATES", DATES_MARCH)
+    a = int(np.flatnonzero(DATES_MARCH > pd.Timestamp(hs.MAP_DATE))[0])     # first view after the map date
+    n = len(DATES_MARCH)
+    young = np.full(n, 0.2)                      # bare until October, then rising: 0.40, 0.45, 0.7, 0.8 ...
+    young[a:] = np.r_[0.40, 0.45, 0.7, np.full(n - a - 3, 0.8)]
+    regrown = np.full(n, 0.2)                    # canopy 0.8 in Aug-Sep, bare twice in October, green again
+    regrown[14:a] = 0.8
+    regrown[a:] = np.r_[0.25, 0.25, 0.6, np.full(n - a - 3, 0.8)]
+    _write_images(tmp_path / "images_c" / f"aoi{AOI}", [(ZONE_POLY, young), (UNIFORM_POLY, regrown),
+                                                       (TINY_POLY, young)])
+    cfg["images"] = str(tmp_path / "images_c")
+    s = hs.run_area(AOI, cfg, "2026-11-15", out_root=tmp_path / "out", zones=False)
+    res = gpd.read_file(tmp_path / "out" / f"aoi{AOI}" / f"aoi{AOI}_harvest_status.gpkg").set_index("src_row")
+    assert res.loc[0, "status"] == "standing"                                # young crop: not an earlier cut
+    assert res.loc[1, "status"] == "harvested" and hs.REVIEW_EARLIER_CUT in res.loc[1, "review"]
+    assert s["earlier_cut"]["parts"] == 1
+    s2 = hs.run_area(AOI, cfg, "2026-11-15", out_root=tmp_path / "out2", zones=False, earlier=False)
+    assert s2["earlier_cut"]["parts"] == 0
