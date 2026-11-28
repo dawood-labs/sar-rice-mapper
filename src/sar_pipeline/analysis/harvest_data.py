@@ -222,6 +222,25 @@ def missing_dates(config: str, start: str, end: str, s2_dir: Path = S2_DIR) -> l
     return [d for d in sorted(oe.scene_dates(poly, start, end)) if not (s2_dir / key / f"{key}_{d[:7]}_S2_{d}.tif").exists()]
 
 
+def process_aoi_restore_only(aoi: int, live_rows, threads: int = 8, start: str = START,
+                             end: str = END_EXCLUSIVE) -> dict:
+    """Restores one AOI's bucket files in [start, end) and nothing else: no Earth Engine, no config or grid needed, and
+    the saved state (whose counters feed the inventory) is not touched. Why: older dates (March-May) are copied from
+    the bucket only; dates the bucket lacks must stay missing, and they must not count as part of the June-on harvest."""
+    t0 = time.time()
+    out = {"internal": aoi, "restored": [], "restored_bytes": 0, "error": "", "seconds": 0.0}
+    try:
+        bucket, _, _ = bucket_info()
+        dates, nbytes, odd = restore_s2(aoi, live_rows, bucket, threads, start, end)
+        out.update(restored=dates, restored_bytes=nbytes, differing=odd)
+        _log(aoi, f"restore-only [{start}, {end}): {len(dates)} files ({nbytes / 1e6:.1f} MB); differing size, kept: {odd}")
+    except Exception as e:                                     # noqa: BLE001 - recorded, the others go on
+        out["error"] = f"{type(e).__name__}: {e}"[:500]
+        _log(aoi, "ERROR " + traceback.format_exc())
+    out["seconds"] = round(time.time() - t0, 1)
+    return out
+
+
 def process_aoi(aoi: int, live_rows, lookup: dict, plan_only: bool = False, threads: int = 8,
                 start: str = START, end: str = END_EXCLUSIVE) -> dict:
     """One AOI end to end (minimum files, restore from the bucket, plan, fetch); never raises, the error is recorded.
@@ -269,19 +288,49 @@ def process_aoi(aoi: int, live_rows, lookup: dict, plan_only: bool = False, thre
     return st
 
 
-def run(aois, workers: int = 7, plan_only: bool = False, threads: int = 8, retry: bool = True) -> list[dict]:
-    """All AOIs in a process pool, then one retry of the failures. Why: 226 AOIs in one to two hours."""
+def run(aois, workers: int = 7, plan_only: bool = False, threads: int = 8, retry: bool = True,
+        start: str = START, end: str = END_EXCLUSIVE, restore_only: bool = False) -> list[dict]:
+    """All AOIs in a process pool, then one retry of the failures. Why: 226 AOIs in one to two hours. ``start`` / ``end``
+    set the date window; ``restore_only`` copies bucket files and never calls Earth Engine. With ``plan_only`` and
+    ``restore_only`` nothing is downloaded: the files and bytes that would be restored are only counted."""
     bucket, base, _ = bucket_info()
     t0 = time.time()
-    live = list_live_s2(bucket, base, aois)
-    lookup = manifest_lookup([f"sar-rice-mapper/{p}" for a in aois for p in minimum_paths(a)])
-    print(f"listed the bucket in {time.time() - t0:.0f} s: {sum(len(v) for v in live.values())} files from {START}",
+    live = list_live_s2(bucket, base, aois, start)
+    print(f"listed the bucket in {time.time() - t0:.0f} s: {sum(len(v) for v in live.values())} files from {start}",
           flush=True)
+    if restore_only:
+        if plan_only:
+            n = b = 0
+            for a in aois:
+                for d, sz, name in live.get(a, []):
+                    f = S2_DIR / f"aoi{a}" / name.rsplit("/", 1)[-1]
+                    if start <= d < end and not f.is_file():
+                        n += 1
+                        b += sz
+            print(json.dumps({"plan_restore_only": True, "window": [start, end], "files_to_restore": n,
+                              "gb": round(b / 1e9, 3)}))
+            return []
+        res = []
+        with ProcessPoolExecutor(workers) as ex:
+            futs = {a: ex.submit(process_aoi_restore_only, a, live.get(a, []), threads, start, end) for a in aois}
+            for i, (a, f) in enumerate(futs.items(), 1):
+                s_ = f.result()
+                res.append(s_)
+                print(f"[{i}/{len(aois)}] aoi{a} restored {len(s_['restored'])} {s_['seconds']} s {s_['error']}",
+                      flush=True)
+        failed = [s_["internal"] for s_ in res if s_["error"]]
+        if failed and retry:                                   # one retry, like the full run
+            print(f"retrying {len(failed)} failed AOIs once: {failed}", flush=True)
+            redo = {x["internal"]: x for x in (process_aoi_restore_only(a, live.get(a, []), threads, start, end)
+                                               for a in failed)}
+            res = [redo.get(s_["internal"], s_) for s_ in res]
+        return res
+    lookup = manifest_lookup([f"sar-rice-mapper/{p}" for a in aois for p in minimum_paths(a)])
 
     def sweep(ids):
         res = []
         with ProcessPoolExecutor(workers) as ex:
-            futs = {a: ex.submit(process_aoi, a, live.get(a, []), lookup, plan_only, threads) for a in ids}
+            futs = {a: ex.submit(process_aoi, a, live.get(a, []), lookup, plan_only, threads, start, end) for a in ids}
             for i, (a, f) in enumerate(futs.items(), 1):
                 s = f.result()
                 res.append(s)
@@ -435,6 +484,10 @@ def main(argv=None) -> int:
     p.add_argument("--threads", type=int, default=8, help="threads per AOI worker")
     p.add_argument("--plan-only", action="store_true", help="run: restore from the bucket and count what Earth Engine "
                    "would have to fetch, fetch nothing")
+    p.add_argument("--start", default=START, help="run: first date to restore / fetch (default %(default)s)")
+    p.add_argument("--end", default=END_EXCLUSIVE, help="run: end date, exclusive (default %(default)s)")
+    p.add_argument("--restore-only", action="store_true", help="run: copy files from the bucket only, never fetch "
+                   "from Earth Engine (with --plan-only: just count)")
     p.add_argument("--prefix", help="qc-layers: folder under the base folder")
     p.add_argument("--suffix", default="_fields_qc.gpkg", help="qc-layers: object-name ending to restore, e.g. "
                    "aoi1233_fields_qc.gpkg for one area")
@@ -462,13 +515,13 @@ def main(argv=None) -> int:
     if a.what == "upload":
         print(json.dumps(upload_new(ids, a.to, Path(a.stage)), indent=1, default=str))
         return 0
-    res = run(ids, a.workers, a.plan_only, a.threads)
+    res = run(ids, a.workers, a.plan_only, a.threads, start=a.start, end=a.end, restore_only=a.restore_only)
     print(json.dumps({"aois": len(res), "failed": [(s["internal"], s["error"]) for s in res if s["error"]],
                       "restored_files": sum(len(s["restored"]) for s in res),
                       "restored_gb": round(sum(s["restored_bytes"] for s in res) / 1e9, 2),
-                      "fetched_files": sum(len(s["fetched"]) for s in res),
-                      "fetched_gb": round(sum(s["fetched_bytes"] for s in res) / 1e9, 2),
-                      "missing_planned": sum(s["missing_planned"] or 0 for s in res),
+                      "fetched_files": sum(len(s.get("fetched", [])) for s in res),
+                      "fetched_gb": round(sum(s.get("fetched_bytes", 0) for s in res) / 1e9, 2),
+                      "missing_planned": sum(s.get("missing_planned") or 0 for s in res),
                       "estimate_mb": round(sum(s.get("estimate_mb", 0) for s in res), 1)}, indent=1))
     return 0
 

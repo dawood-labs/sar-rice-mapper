@@ -79,3 +79,20 @@ def test_minimum_paths_use_the_config_outline_name(tmp_path):
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "aoi9_monsoon2026.yaml").write_text("aoi: {key: aoi9, path: data/aoi/outline_x.gpkg}\n")
     assert hd.minimum_paths(9, tmp_path) == ["processed/aoi9/monsoon2026/grid/grid_def.json", "data/aoi/outline_x.gpkg"]
+
+
+def test_restore_only_never_touches_earth_engine_or_state(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_restore(aoi, rows, bucket, threads, start, end):
+        seen["window"] = (start, end)
+        return ["2026-03-05"], 7, []
+
+    monkeypatch.setattr(hd, "bucket_info", lambda: (None, "b", "k"))
+    monkeypatch.setattr(hd, "restore_s2", fake_restore)
+    monkeypatch.setattr(hd, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(hd, "STATUS", tmp_path / "status")
+    monkeypatch.setattr(hd, "missing_dates", lambda *a, **k: (_ for _ in ()).throw(AssertionError("Earth Engine")))
+    r = hd.process_aoi_restore_only(5, [], 2, "2026-03-01", "2026-06-01")
+    assert r["restored"] == ["2026-03-05"] and r["error"] == "" and seen["window"] == ("2026-03-01", "2026-06-01")
+    assert not hd.state_path(5).exists()          # the state file is never written by this path
