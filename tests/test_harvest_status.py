@@ -504,14 +504,14 @@ def test_cut_level_matches_the_rule_and_earlier_cut_needs_two_low_views():
     after = np.array(dates) > hs.MAP_DATE
     w = v.copy()
     w[np.flatnonzero(after)[1:3]] = 0.3                       # two consecutive bare views after the map date
-    assert hs.earlier_cut(w, dates, lv["cut"]) == dates[np.flatnonzero(after)[1]]
+    assert hs.earlier_cut(w, dates, lv["cut"]) == (dates[np.flatnonzero(after)[1]], "bare")
     w1 = v.copy()
     w1[np.flatnonzero(after)[1]] = 0.3                        # one low view only: haze, not a cut
-    assert hs.earlier_cut(w1, dates, lv["cut"]) is None
+    assert hs.earlier_cut(w1, dates, lv["cut"]) == (None, None)
     young = v.copy()                                          # still growing after the map date, never cut
     young[: np.flatnonzero(after)[0] + 2] = np.linspace(0.2, 0.5, np.flatnonzero(after)[0] + 2)
-    assert hs.earlier_cut(young, dates, lv["cut"]) is not None                     # the rule as specified fires
-    assert hs.earlier_cut(young, dates, lv["cut"], canopy=lv["canopy"]) is None    # the canopy guard does not
+    assert hs.earlier_cut(young, dates, lv["cut"])[0] is not None                  # without the canopy guard: fires
+    assert hs.earlier_cut(young, dates, lv["cut"], canopy=lv["canopy"]) == (None, None)    # the guard: no cut
 
 
 def test_a_dry_season_peak_on_the_second_or_third_view_is_trimmed():
@@ -546,3 +546,39 @@ def test_a_young_crop_still_rising_in_october_is_not_relabelled(tmp_path, monkey
     assert s["earlier_cut"]["parts"] == 1
     s2 = hs.run_area(AOI, cfg, "2026-11-15", out_root=tmp_path / "out2", zones=False, earlier=False)
     assert s2["earlier_cut"]["parts"] == 0
+
+
+def test_a_dip_that_does_not_go_bare_is_not_a_cut(tmp_path, monkeypatch):
+    days = (DATES_MARCH - hs.DAY0).days.to_numpy().astype(float)
+    dates = [str(x.date()) for x in DATES_MARCH]
+    a = int(np.flatnonzero(DATES_MARCH > pd.Timestamp(hs.MAP_DATE))[0])
+    n = len(DATES_MARCH)
+    curve = np.full(n, 0.2)
+    curve[14:a] = 0.8
+    curve[a:] = np.r_[0.6, 0.6, 0.8, np.full(n - a - 3, 0.8)]         # below the cut level, above half-way
+    lv = hs.cut_level(days, curve)
+    half = lv["empty"] + (lv["canopy"] - lv["empty"]) / 2
+    assert lv["cut"] > 0.6 > half
+    assert hs.earlier_cut(curve, dates, lv["cut"], canopy=lv["canopy"], bare=half) == (dates[a], "dip")
+    cfg = _write_zone_scene(tmp_path)
+    monkeypatch.setitem(globals(), "DATES", DATES_MARCH)
+    bare = curve.copy()
+    bare[a:a + 2] = 0.25
+    _write_images(tmp_path / "images_d" / f"aoi{AOI}", [(ZONE_POLY, curve), (UNIFORM_POLY, bare), (TINY_POLY, curve)])
+    cfg["images"] = str(tmp_path / "images_d")
+    s = hs.run_area(AOI, cfg, "2026-11-15", out_root=tmp_path / "out", zones=False)
+    res = gpd.read_file(tmp_path / "out" / f"aoi{AOI}" / f"aoi{AOI}_harvest_status.gpkg").set_index("src_row")
+    assert res.loc[0, "status"] == "standing" and hs.REVIEW_DIP in res.loc[0, "review"]
+    assert res.loc[1, "status"] == "harvested" and hs.REVIEW_EARLIER_CUT in res.loc[1, "review"]
+    assert s["earlier_cut"]["parts"] == 1 and s["earlier_cut"]["dip_parts"] == 2      # the tiny polygon dips too
+
+
+def test_a_reference_day_from_the_config_is_used_and_later_images_are_read(tmp_path):
+    cfg = _write_zone_scene(tmp_path)
+    last = DATES[-1]
+    later = last + pd.Timedelta(days=12)                                  # after the default window's end
+    src = next((tmp_path / "images" / f"aoi{AOI}").glob(f"*_S2_{last:%Y-%m-%d}.tif"))
+    (src.parent / f"aoi{AOI}_{later:%Y-%m}_S2_{later:%Y-%m-%d}.tif").write_bytes(src.read_bytes())
+    cfg["ref_days"] = {str(AOI): f"{later:%Y-%m-%d}"}
+    s = hs.run_area(AOI, cfg, None, out_root=tmp_path / "out")
+    assert s["img_date"] == f"{later:%Y-%m-%d}" and not s["img_date_in_window"]

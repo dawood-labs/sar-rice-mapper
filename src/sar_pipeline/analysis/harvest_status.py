@@ -43,6 +43,8 @@ because they contain private names)::
       "images":         "data/s2_dates_masks",                       (optional, this is the default)
       "fields_root":    "processed/_batch/s2_2026/rice_map_2026-10-05_qc",   (optional, default)
       "field_layers":   {"<area id>": "<explicit field layer path>"}  (optional overrides)
+      "ref_days":       {"<area id>": "YYYY-MM-DD"}                   (optional fixed reference days, used when
+                                                                       no --ref-day is given)
     }
 
 Per-date Sentinel-2 images: ``<images>/aoi<ID>/aoi<ID>_<YYYY-MM>_S2_<YYYY-MM-DD>.tif`` with band descriptions B4, B8
@@ -829,6 +831,7 @@ def trimmed_status(days, vals, dates, before: str = MAP_DATE) -> tuple[dict, str
 #: green again in November is a new crop or regrowth; the rice the buyer mapped on the map date is harvested.
 EARLIER_CUT = True
 REVIEW_EARLIER_CUT = "cut earlier, green again (regrowth or new crop)"
+REVIEW_DIP = "dipped after the map date but not bare: check"
 #: The rule (owner, 28 Nov 2026): a part's curve starts at its lowest view before MAP_DATE whenever the series
 #: maximum lies before that view, i.e. the highest greenness belongs to an earlier crop (area 1: 1,508 parts, 927 ac,
 #: had their March peak on the 2nd or 3rd view, which left the rule a rise of ~0.01 and called them harvested).
@@ -865,21 +868,30 @@ def cut_level(days, vals) -> dict | None:
     now = float(np.median(v[-LAST_VIEWS:]))
     if rise > 0 and (v[-2] - v[-1]) / rise > CUT_SHARE:
         now = min(now, float(v[-1]))
-    return {"canopy": canopy, "rise": rise, "now": now, "cut": canopy - CUT_SHARE * rise,
+    return {"canopy": canopy, "rise": rise, "empty": empty, "now": now, "cut": canopy - CUT_SHARE * rise,
             "drop_share": (canopy - now) / rise if rise > 0 else np.nan}
 
 
-def earlier_cut(vals, dates, cut: float, after: str = MAP_DATE, canopy: float | None = None) -> str | None:
-    """Date of the first of two CONSECUTIVE clear views after ``after`` that both lie below ``cut``, else None. Why
-    two: one low view can be haze the mask missed; two in a row is the bare field. A harvest cannot be undone, so a
-    part that was this low after the map date is harvested even if it is green again now."""
+def earlier_cut(vals, dates, cut: float, after: str = MAP_DATE, canopy: float | None = None,
+                bare: float | None = None) -> tuple[str | None, str | None]:
+    """``(date, kind)`` of an earlier cut: two CONSECUTIVE clear views after ``after`` that both lie below ``cut``
+    (and, with ``canopy``, follow a view at or above it), else ``(None, None)``.
+
+    ``kind`` (owner, 28 Nov 2026: only a field that really went bare was cut): ``"bare"`` when both views are at or
+    below ``bare`` (the half-way level between the curve's empty level and its canopy), else ``"dip"`` (below the cut
+    level, not bare: the label stays, a review note asks for a look). A bare pair anywhere wins over an earlier dip;
+    the date is that of the first view of the deciding pair. Why two views: one low view can be haze the mask missed.
+    A harvest cannot be undone, so a part that went bare after the map date is harvested even if green again now."""
     v = np.asarray(vals, float)
     dd = np.asarray(dates, dtype=str)
     idx = np.flatnonzero(dd > after)
+    dip = None
     for a, b in zip(idx[:-1], idx[1:]):
         if v[a] < cut and v[b] < cut and (canopy is None or bool((v[:a] >= canopy).any())):
-            return str(dd[a])
-    return None
+            if bare is None or (v[a] <= bare and v[b] <= bare):
+                return str(dd[a]), "bare"
+            dip = dip or str(dd[a])
+    return (dip, "dip") if dip else (None, None)
 
 
 def close_to_cut(drop_share) -> bool:
@@ -1048,6 +1060,9 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
     timing["parts_s"] = time.time() - t
 
     t = time.time()
+    # a per-area reference day from the local config ("ref_days": {"<area id>": "YYYY-MM-DD"}) when none is given;
+    # images are read up to the later of that day and the default window's end
+    ref_day = ref_day or {str(k): v for k, v in (cfg.get("ref_days") or {}).items()}.get(str(aoi))
     end = max(pd.Timestamp(ref_day), pd.Timestamp(REF_FALLBACK[1])) if ref_day else pd.Timestamp(REF_FALLBACK[1])
     files = image_dates(aoi, cfg.get("images") or DEFAULT_IMAGES, SERIES_START, str(end.date()))
     if not files:
@@ -1111,6 +1126,8 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
     trimmed = np.zeros(len(parts), dtype=bool)
     trim_date = [None] * len(parts)
     cut_from = [None] * len(parts)                 # first low view of an earlier cut (relabelled parts)
+    dip_from = [None] * len(parts)                 # first low view of a dip that did not go bare (label kept)
+    cut_kind = [None] * len(parts)
     flags = [[] for _ in range(len(parts))]
     for i in range(len(parts)):
         ok = (sh[i] >= MIN_CLEAR_SHARE) & np.isfinite(med[i])
@@ -1138,10 +1155,16 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
                 if lv is None or not np.isclose(lv["drop_share"], r["drop_share"], equal_nan=True, rtol=0, atol=1e-9):
                     raise RuntimeError(f"cut_level disagrees with crop_stage.field_status on part {i}")
                 if r["status"] == "standing" and earlier_cut_on:
-                    cut_from[i] = earlier_cut(cv, cd, lv["cut"], canopy=lv["canopy"] if after_canopy_on else None)
-                    if cut_from[i]:
+                    when, kind = earlier_cut(cv, cd, lv["cut"], canopy=lv["canopy"] if after_canopy_on else None,
+                                             bare=lv["empty"] + (lv["canopy"] - lv["empty"]) / 2)
+                    cut_kind[i] = kind
+                    if kind == "bare":
+                        cut_from[i] = when
                         r = {**r, "status": "harvested"}
                         flags[i].append(REVIEW_EARLIER_CUT)
+                    elif kind == "dip":
+                        dip_from[i] = when
+                        flags[i].append(REVIEW_DIP)
                 if r["status"] == "standing":
                     allv = med[i][ok]
                     half = (np.min(allv) + np.max(allv)) / 2
@@ -1158,6 +1181,7 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
     parts["trimmed"] = trimmed
     parts["trim_date"] = trim_date
     parts["earlier_cut_from"] = cut_from
+    parts["dip_from"] = dip_from
     parts["drop_share"] = drop
     parts["ndvi_dates"] = vdates
     parts["ndvi"] = vvals
@@ -1256,7 +1280,9 @@ def run_area(aoi: int, cfg: dict, ref_day: str | None = None, out_root=OUT, rows
         "no_data_causes": {k: int(v) for k, v in pd.Series([c for c in causes if c]).value_counts().items()},
         "switches": {"trim_earlier_peak": trim_peak_on, "canopy_guard": after_canopy_on},
         "earlier_cut": {"on": earlier_cut_on, "parts": int(sum(c is not None for c in cut_from)),
-                        "acres": round(float(parts.loc[[c is not None for c in cut_from], "area_ac"].sum()), 3)},
+                        "acres": round(float(parts.loc[[c is not None for c in cut_from], "area_ac"].sum()), 3),
+                        "dip_parts": int(sum(c is not None for c in dip_from)),
+                        "dip_acres": round(float(parts.loc[[c is not None for c in dip_from], "area_ac"].sum()), 3)},
         "views_per_part": {"median": float(np.median(parts["n_views"])) if len(parts) else 0.0,
                            "p10": float(np.percentile(parts["n_views"], 10)) if len(parts) else 0.0},
         "trimmed": {"parts": int(trimmed.sum()),
@@ -1475,6 +1501,8 @@ def summarize(out_root=OUT) -> dict:
                      "zones_divided": sm["zones"]["parts_divided"],
                      "earlier_cut_parts": (sm.get("earlier_cut") or {}).get("parts", 0),
                      "earlier_cut_acres": (sm.get("earlier_cut") or {}).get("acres", 0.0),
+                     "dip_parts": (sm.get("earlier_cut") or {}).get("dip_parts", 0),
+                     "dip_acres": (sm.get("earlier_cut") or {}).get("dip_acres", 0.0),
                      "trimmed_parts": (sm.get("trimmed") or {}).get("parts", 0),
                      "trimmed_acres": (sm.get("trimmed") or {}).get("acres", 0.0),
                      "views_median": (sm.get("views_per_part") or {}).get("median"),
@@ -1510,6 +1538,7 @@ def summarize(out_root=OUT) -> dict:
             "max_union_diff_m2": float(worst.max_union_diff_m2),
             "max_union_diff_at": [int(worst.aoi), worst.worst_src_row],
             "earlier_cut": {"parts": int(t.earlier_cut_parts.sum()), "acres": round(float(t.earlier_cut_acres.sum()), 3),
+                            "dip_parts": int(t.dip_parts.sum()), "dip_acres": round(float(t.dip_acres.sum()), 3),
                             "top_areas": {int(r.aoi): [int(r.earlier_cut_parts), round(float(r.earlier_cut_acres), 1)]
                                           for r in t.nlargest(10, "earlier_cut_acres").itertuples()}},
             "views_median_of_area_medians": float(t.views_median.median()),
