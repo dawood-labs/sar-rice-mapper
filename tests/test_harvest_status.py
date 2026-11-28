@@ -356,3 +356,128 @@ def test_uniform_large_part_keeps_its_geometry_with_zones_on(tmp_path):
     buyer = gpd.read_file(tmp_path / "buyer.shp")
     assert len(res) == 3
     assert all(shapely.equals_exact(a, b, tolerance=0.0) for a, b in zip(res.geometry, buyer.geometry))
+
+
+# ------------------------------------------------------------------ robustness, field-layer search, reference day
+def test_field_layer_is_found_in_a_deeper_folder_and_duplicates_fail(tmp_path):
+    cfg = _write_zone_scene(tmp_path)
+    root = tmp_path / "qc"
+    deep = root / "a_run_name" / "first_set" / AREA_NAME
+    deep.mkdir(parents=True)
+    src = root / "second_set" / AREA_NAME / f"{AREA_NAME}_fields_qc.gpkg"
+    src.rename(deep / src.name)                            # only the deeper copy exists now
+    assert sorted(hs.field_layer(AOI, cfg)["field_id"]) == ["u1", "z1"]
+    other = root / "elsewhere" / AREA_NAME
+    other.mkdir(parents=True)
+    (other / src.name).write_bytes((deep / src.name).read_bytes())
+    with pytest.raises(RuntimeError, match="more than one"):
+        hs.field_layer(AOI, cfg)
+
+
+def test_reference_day_fallback_takes_the_latest_clear_date_and_the_latest_tie():
+    d = pd.DatetimeIndex(["2026-11-02", "2026-11-10", "2026-11-12", "2026-11-20"])
+    assert hs.reference_day(d, [1.0, 0.9, 0.85, 0.1]) == (pd.Timestamp("2026-11-12"), False)
+    assert hs.reference_day(d, [0.5, 0.6, 0.6, 0.2]) == (pd.Timestamp("2026-11-12"), False)
+
+
+def test_clear_share_is_measured_inside_the_polygons(tmp_path):
+    cfg = _write_zone_scene(tmp_path)
+    _write_images(tmp_path / "images2" / f"aoi{AOI}", [(ZONE_POLY, _curve(False))], cloud=_rect(0, 150, 600, 400))
+    files = hs.image_dates(AOI, tmp_path / "images2")
+    from rasterio.features import rasterize
+
+    inside = np.flatnonzero(rasterize([(ZONE_POLY, 1)], out_shape=(H, W), transform=from_origin(X0, Y0, 10, 10),
+                                      fill=0).ravel())
+    whole = hs.read_series(files)[4]
+    mine = hs.read_series(files, inside)[4]
+    assert (whole < hs.REF_MIN_CLEAR).all() and (mine == 1.0).all()
+
+
+def test_a_polygon_whose_parts_fail_is_written_whole(tmp_path, monkeypatch):
+    from shapely.errors import GEOSException
+
+    cfg = _write_zone_scene(tmp_path)
+    real = hs.make_parts
+
+    def broken(poly, fields, sindex=None, snap=False):
+        if abs(poly.area - ZONE_POLY.area) < 1.0:
+            raise GEOSException("TopologyException: side location conflict (test)")
+        return real(poly, fields, sindex, snap)
+
+    monkeypatch.setattr(hs, "make_parts", broken)
+    s = hs.run_area(AOI, cfg, "2026-11-15", out_root=tmp_path / "out")
+    assert s["geometry"]["parts_retry"] == 1 and s["geometry"]["parts_fallback"] == 1
+    res = gpd.read_file(tmp_path / "out" / f"aoi{AOI}" / f"aoi{AOI}_harvest_status.gpkg")
+    buyer = gpd.read_file(tmp_path / "buyer.shp")
+    z = res[res.src_row == 0]
+    assert len(z) == 1 and hs.REVIEW_GEOMETRY in z.review.iloc[0]       # not zoned either
+    assert shapely.equals_exact(z.geometry.iloc[0], buyer.geometry.iloc[0], tolerance=0.0)
+
+    def flaky(poly, fields, sindex=None, snap=False):              # fails once, works on the snapped copy
+        if not snap and abs(poly.area - ZONE_POLY.area) < 1.0:
+            raise GEOSException("TopologyException (test)")
+        return real(poly, fields, sindex, snap)
+
+    monkeypatch.setattr(hs, "make_parts", flaky)
+    s = hs.run_area(AOI, cfg, "2026-11-15", out_root=tmp_path / "out2")
+    assert s["geometry"]["parts_retry"] == 1 and s["geometry"]["parts_fallback"] == 0
+    assert s["polygons_cut"] == 1                                    # zones still cut it
+
+
+def test_a_crumb_joins_its_neighbour_so_no_area_is_lost():
+    poly = _rect(0, 0, 20, 10)
+    parts = [{"label": "standing", "review": "", "geometry": _rect(0, 0, 10, 10)},
+             {"label": "harvested", "review": "", "geometry": shapely.difference(_rect(10, 0, 20, 10),
+                                                                                  _rect(19.9, 0, 20, 5))},
+             {"label": "standing", "review": "", "geometry": _rect(19.9, 0, 20, 5)}]      # 0.5 m2 standing sliver
+    rows, chk = hs.polygon_output(0, None, poly, parts)
+    assert len(rows) == 2 and chk["crumbs_m2"] == 0.0
+    m = gpd.GeoSeries([r["geometry"] for r in rows], crs=4326).to_crs(hs.METRIC_CRS)
+    assert shapely.symmetric_difference(shapely.union_all(m.values), poly).area < 1e-3
+
+
+# ------------------------------------------------------------------ earlier crop in the series: trimmed curve
+DATES_MARCH = pd.date_range(end="2026-11-15", periods=26, freq="10D")      # from 9 March
+
+
+def _two_crops(cut: bool) -> np.ndarray:
+    """Green dry-season crop in March (0.85, higher than the rice), bare April-July, rice canopy 0.75 from
+    September; ``cut``: the last three views fall to 0.3."""
+    d = (DATES_MARCH - DATES_MARCH[0]).days.to_numpy()
+    v = np.where(d < 50, 0.85 - 0.7 * d / 50, 0.15)
+    rise = (DATES_MARCH - pd.Timestamp("2026-08-01")).days.to_numpy()
+    v = np.where(rise > 0, np.clip(0.15 + 0.6 * rise / 31, 0.15, 0.75), v)
+    if cut:
+        v[-3:] = 0.3
+    return v
+
+
+def test_trimmed_curve_rule_on_its_own():
+    days = (DATES_MARCH - hs.DAY0).days.to_numpy().astype(float)
+    dates = [str(x.date()) for x in DATES_MARCH]
+    for cut, want in ((True, "harvested"), (False, "standing")):
+        v = _two_crops(cut)
+        assert crop_stage.field_status(days, v)["status"] == "no data"      # the untrimmed rule gives up
+        assert hs.first_view_peak(v)
+        r, td = hs.trimmed_status(days, v, dates)
+        assert r["status"] == want and "2026-04-01" <= td < hs.MAP_DATE
+    assert not hs.first_view_peak(_curve(True))                             # an ordinary curve is not trimmed
+
+
+def test_earlier_crop_parts_are_labelled_from_the_bare_field(tmp_path, monkeypatch):
+    cfg = _write_zone_scene(tmp_path)
+    monkeypatch.setitem(globals(), "DATES", DATES_MARCH)
+    _write_images(tmp_path / "images_b" / f"aoi{AOI}", [(ZONE_POLY, _two_crops(True)),
+                                                       (UNIFORM_POLY, _two_crops(False)),
+                                                       (TINY_POLY, _curve(True))])
+    cfg["images"] = str(tmp_path / "images_b")
+    s = hs.run_area(AOI, cfg, "2026-11-15", out_root=tmp_path / "out", zones=False)
+    assert s["trimmed"]["parts"] == 2
+    res = gpd.read_file(tmp_path / "out" / f"aoi{AOI}" / f"aoi{AOI}_harvest_status.gpkg").set_index("src_row")
+    assert res.loc[0, "status"] == "harvested" and res.loc[1, "status"] == "standing"
+    assert hs.REVIEW_TRIMMED in res.loc[0, "review"] and hs.REVIEW_TRIMMED in res.loc[1, "review"]
+    parts = pd.read_parquet(tmp_path / "out" / f"aoi{AOI}" / f"aoi{AOI}_parts.parquet").set_index("src_row")
+    assert parts.loc[0, "trimmed"] and parts.loc[0, "trim_date"] < hs.MAP_DATE
+    assert not parts.loc[2, "trimmed"]                                       # its peak is not the first view
+    rv = gpd.read_file(tmp_path / "out" / f"aoi{AOI}" / f"aoi{AOI}_parts.gpkg")
+    assert {"trimmed", "trim_date"} <= set(rv.columns)
