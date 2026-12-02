@@ -685,10 +685,14 @@ def planting(tracks, green_day: float, wet_from: float = -np.inf, previous: bool
 
 
 
-def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY) -> Path:
+def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY, previous=None,
+          previous_day: str | None = None) -> Path:
     """:func:`pixel_stage` for every pixel of every QC'd field; writes ``pixel_stage.parquet`` (one row per pixel) and
     ``field_stage.csv`` (per field, from its interior pixels: status by majority, share harvested, median sowing date
-    and its spread, harvest window)."""
+    and its spread, harvest window).
+
+    ``previous`` + ``previous_day`` = an UPDATE of a layer that was already reviewed and delivered (user, 2 Dec 2026:
+    the same fields again on the newest clear image): see :func:`carry_over`."""
     from . import ndvi_5day as nd
     from . import radar_water as rw
     from .. import config as cm
@@ -847,6 +851,7 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
 
     f = t.groupby("field_id").apply(one, include_groups=False).reset_index()
     f["source"] = "rule"
+    rule = f.copy()  # the rule's own answer, before the single-field decisions below (used by carry_over)
     ov = d / "overrides.csv"
     if ov.exists():
         # the user's own decisions for single fields (``field`` = last digits of the id, ``sowing_date``, ``status``,
@@ -875,8 +880,50 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
             # a reading of the curves and the image by the assistant is named as such, not as the user's decision
             f.loc[m, "source"] = "assistant reading" if r.why.startswith("assistant") else "user decision"
             f.loc[m, "note"] = r.why
+    if previous is not None:
+        f = carry_over(f, rule, pd.read_csv(previous), previous_day or AGE_DAY, age_day)
     f.to_csv(d / "field_stage.csv", index=False)
     return d / "field_stage.csv"
+
+
+def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, before_day: str, age_day: str) -> pd.DataFrame:
+    """An update of an earlier, reviewed field table (``before``, map date ``before_day``) to a newer image
+    (``age_day``): only what the new images can change is changed.
+
+    * A field that was **harvested** before keeps its whole row: a cut field cannot stand again, and stubble that
+      greens up must not undo a harvest date the user accepted.
+    * A field that was **standing** before keeps its planting date (the user corrected many by hand; the radar
+      passes before green-up did not change), and takes today's status from the rule alone (``rule`` = the table
+      before the single-field decisions: a "standing" decision made for the earlier date says nothing about now).
+      Its age runs to ``age_day`` while it stands, to the harvest date once cut.
+    * A standing field the rule now dates as cut on or before ``before_day`` contradicts the reviewed layer: it is
+      kept as the rule reads it but noted for a look.
+
+    Why a separate step: re-running the planting rules on a later date shifts the area's own statistics (which
+    passes are common, how long harvested crops lasted) and would silently move dates nobody asked to move."""
+    out = now.set_index("field_id").copy()
+    rule, before = rule.set_index("field_id"), before.set_index("field_id")
+    sow_cols = ["sowing_median", "sowing_q25", "sowing_q75"]
+    for fid in out.index.intersection(before.index):
+        b = before.loc[fid]
+        if b["status"] == "harvested":
+            for c in before.columns.intersection(out.columns):
+                out.loc[fid, c] = b[c]
+            continue
+        r = rule.loc[fid]
+        out.loc[fid, sow_cols] = b[sow_cols].values
+        out.loc[fid, ["source", "transplanted_pct"]] = b[["source", "transplanted_pct"]].values
+        cut = r["status"] == "harvested" and pd.notna(r["harvest_to"])
+        out.loc[fid, "status"] = "harvested" if cut else "standing"
+        out.loc[fid, ["harvest_from", "harvest_to"]] = (r["harvest_from"], r["harvest_to"]) if cut else (None, None)
+        end = pd.Timestamp(r["harvest_to"]) if cut else pd.Timestamp(age_day)
+        sow = b["sowing_median"]
+        out.loc[fid, "age_median"] = float((end - pd.Timestamp(sow)).days) if pd.notna(sow) else np.nan
+        note = "" if pd.isna(r["note"]) else r["note"]
+        if cut and pd.Timestamp(r["harvest_to"]) <= pd.Timestamp(before_day):
+            note = f"review: standing on {before_day}, the rule now dates the cut earlier"
+        out.loc[fid, "note"] = note
+    return out.reset_index()
 
 
 def score(aoi: int, readings_csv) -> pd.DataFrame:
@@ -920,12 +967,12 @@ def month_week(day, back_days: int = 0) -> str | None:
 DROP_COLUMNS = ("sub_class", "origin", "review")
 
 
-def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS) -> Path:
+def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS, age_day: str = AGE_DAY) -> Path:
     """The QC'd field layer with the stage columns added, everything else exactly as it was (user, 19 Nov 2026).
 
     * ``status``: ``standing`` or ``harvested``;
     * ``sowing_date``: planting date (every field);
-    * ``crop_age``: days from planting to :data:`AGE_DAY` for a standing field, to its harvest date for a harvested
+    * ``crop_age``: days from planting to ``age_day`` (the map date) for a standing field, to its harvest date for a harvested
       one (user, 20 Nov 2026);
     * ``harvest_date``: harvested fields only, the first clear image that shows the field cut (it was cut between the
       clear image before it and this one);
@@ -942,7 +989,7 @@ def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS) -> Path:
     qc = Path(json.loads((d / "inputs.json").read_text())["qc"])
     fs = pd.read_csv(d / "field_stage.csv").set_index("field_id")
     ids = load_fields(qc)["field_id"].tolist()
-    out = d / "delivery" / (name or f"{qc.stem}_crop_stage_{AGE_DAY}.gpkg")
+    out = d / "delivery" / (name or f"{qc.stem}_crop_stage_{age_day}.gpkg")
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(qc, out)
     con = sqlite3.connect(out)
@@ -965,7 +1012,7 @@ def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS) -> Path:
             standing = r["status"] == "standing"
             # from the delivered date itself, so date and age always agree (the pixel-age median can differ by a pass)
             hd = None if standing or pd.isna(r["harvest_to"]) else str(r["harvest_to"])
-            age = (pd.Timestamp(AGE_DAY if standing else hd) - pd.Timestamp(r["sowing_median"])).days \
+            age = (pd.Timestamp(age_day if standing else hd) - pd.Timestamp(r["sowing_median"])).days \
                 if standing or hd else None
             con.execute(f'UPDATE "{table}" SET status = ?, sowing_date = ?, sow_week = ?, crop_age = ?, harvest_date = ?, '
                         f'harv_week = ? WHERE "{pk}" = ?',
@@ -1072,14 +1119,17 @@ def main(argv=None) -> int:
     p.add_argument("--fields", nargs="*", help="sheet: field ids (default: n fields spread over sizes)")
     p.add_argument("--n", type=int, default=9)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--name", default="sheet_1")
+    p.add_argument("--name", default="sheet_1", help="sheet: sheet name; deliver: file name of the layer")
+    p.add_argument("--age-day", default=AGE_DAY, help="stage / deliver: the map date (newest clear image)")
+    p.add_argument("--previous", help="stage: field_stage csv of the earlier, reviewed run to update (see carry_over)")
+    p.add_argument("--previous-day", help="stage: the map date of --previous")
     a = p.parse_args(argv)
     if a.step == "prepare":
         out, rep = prepare_fields(a.src, a.out)
         print(out)
         print(json.dumps(rep, indent=1))
     elif a.step == "deliver":
-        print(deliver(a.aoi))
+        print(deliver(a.aoi, None if a.name == "sheet_1" else a.name, age_day=a.age_day))
     elif a.step == "score":
         t = score(a.aoi, a.readings)
         print(t.to_string(index=False))
@@ -1087,7 +1137,7 @@ def main(argv=None) -> int:
         print(f"{len(d)} fields with a date: within 10 days {int((d <= 10).sum())}, within 16 days {int((d <= 16).sum())}, "
               f"median |diff| {d.median():.0f} d; no date {int(t['diff_days'].isna().sum())}")
     elif a.step == "stage":
-        print(stage(a.aoi, a.qc, a.run))
+        print(stage(a.aoi, a.qc, a.run, a.age_day, a.previous, a.previous_day))
     elif a.step == "curves":
         print(curves(a.aoi, a.qc, a.run))
     else:

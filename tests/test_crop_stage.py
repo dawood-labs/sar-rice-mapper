@@ -94,3 +94,34 @@ def test_prepare_fields_cuts_overlap_and_gives_unique_ids(tmp_path):
     assert sorted(f["field_id"]) == ["x_p000001", "x_p000001_b", "x_qc001"]
     assert f.loc[f["field_id"] == "x_p000001", "area_ac"].iloc[0] > f.loc[f["field_id"] == "x_p000001_b", "area_ac"].iloc[0]
     assert list(f["fid_no"]) == [1, 2, 3]
+
+
+def test_carry_over_keeps_reviewed_rows_and_updates_only_the_status():
+    """An update to a newer image: a harvested field keeps its row, a standing field keeps its planting date and
+    takes the rule's status of today (a 'standing' decision made for the earlier date does not hold it)."""
+    import pandas as pd
+
+    cols = ["field_id", "status", "sowing_median", "sowing_q25", "sowing_q75", "note", "transplanted_pct", "age_median",
+            "harvest_from", "harvest_to", "source"]
+    before = pd.DataFrame([
+        ["a", "harvested", "2026-07-03", "2026-07-03", "2026-07-03", "", 100.0, 125.0, "2026-11-02", "2026-11-05", "rule"],
+        ["b", "standing", "2026-07-15", "2026-07-15", "2026-07-15", "", 100.0, 123.0, None, None, "user decision"],
+        ["c", "standing", "2026-07-31", "2026-07-31", "2026-07-31", "", 100.0, 107.0, None, None, "rule"],
+        ["d", "standing", "2026-07-31", "2026-07-31", "2026-07-31", "", 100.0, 107.0, None, None, "rule"]], columns=cols)
+    rule = pd.DataFrame([
+        ["a", "standing", "2026-07-31", "2026-07-31", "2026-07-31", "", 100.0, 122.0, None, None, "rule"],
+        ["b", "harvested", "2026-08-08", "2026-08-08", "2026-08-08", "", 100.0, 111.0, "2026-11-22", "2026-11-27", "rule"],
+        ["c", "standing", "2026-08-12", "2026-08-12", "2026-08-12", "", 100.0, 110.0, None, None, "rule"],
+        ["d", "harvested", "2026-07-31", "2026-07-31", "2026-07-31", "", 100.0, 100.0, "2026-11-05", "2026-11-14", "rule"]],
+        columns=cols)
+    now = rule.copy()
+    now.loc[1, "status"] = "standing"  # an old single-field decision
+    out = cs.carry_over(now, rule, before, "2026-11-15", "2026-11-30").set_index("field_id")
+    assert out.loc["a", ["status", "sowing_median", "harvest_to", "age_median"]].tolist() == ["harvested", "2026-07-03",
+                                                                                           "2026-11-05", 125.0]
+    assert out.loc["b", ["status", "sowing_median", "harvest_to", "source"]].tolist() == ["harvested", "2026-07-15",
+                                                                                         "2026-11-27", "user decision"]
+    assert out.loc["b", "age_median"] == 135.0  # 15 July -> 27 November
+    assert out.loc["c", ["status", "sowing_median"]].tolist() == ["standing", "2026-07-31"]
+    assert out.loc["c", "age_median"] == 122.0  # 31 July -> 30 November
+    assert out.loc["d", "note"].startswith("review: standing on 2026-11-15")
