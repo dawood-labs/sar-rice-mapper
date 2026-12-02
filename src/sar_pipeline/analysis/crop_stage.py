@@ -1029,6 +1029,42 @@ def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS, age_day: str =
     return out
 
 
+def handover(aoi: int, layer, dest: str, since: str, age_day: str, key: str | None = None) -> dict:
+    """Puts one delivery layer (GeoPackage + its shapefile zip), the AOI boundary, every Sentinel-2 image of the AOI
+    from ``since`` on and a short README into ``<base folder>/<dest>/`` of the project bucket, then checks every
+    object's size. Why: the reviewer downloads one folder and sees the labels on the same images they were read from
+    (user, 2 Dec 2026). Objects of the same size are skipped; nothing is deleted."""
+    from . import rice_map_delivery as rmd
+
+    layer, d = Path(layer), out_dir(aoi)
+    s2 = sorted(f for f in Path("data/s2_dates_masks", f"aoi{aoi}").glob("*.tif") if f.stem[-10:] >= since)
+    clear = pd.read_csv(d / "s2_clear_dates.csv").set_index("date")["clear_pct"].to_dict()
+    readme = d / "delivery" / f"README_{age_day}.txt"
+    readme.write_text("\n".join([
+        f"Crop stage of the rice fields, map date {age_day} (newest clear Sentinel-2 image).",
+        f"output/{layer.name} (+ shapefile zip): status = standing / harvested; sowing_date + sow_week; crop_age = days "
+        f"from sowing to {age_day} (standing) or to the harvest date (harvested); harvest_date + harv_week = first "
+        "clear image that shows the field cut.",
+        "s2/: Sentinel-2 images, bands B2 B3 B4 B5 B8 B11 B12 QA60 SCL clear (reflectance x 10000). Clear share of the area:",
+        *[f"  {f.name}: {clear.get(f.stem[-10:], float('nan')):.0f} %" for f in s2], ""]))
+    items = [(f"output/{layer.name}", layer), (f"output/{layer.stem}_shp.zip", layer.with_name(layer.stem + "_shp.zip")),
+             ("README.txt", readme)] + [(f"s2/{f.name}", f) for f in s2]
+    b = sorted(d.glob("*_boundary.gpkg"))
+    items += [(f"output/{b[0].name}", b[0])] if b else []
+    bucket, base = rmd._bucket(aoi, key)
+    prefix = f"{base}/{dest}"
+    have = {x.name: x.size for x in bucket.list_blobs(prefix=prefix + "/")}
+    sent = 0
+    for name, f in items:
+        if have.get(f"{prefix}/{name}") != f.stat().st_size:
+            bucket.blob(f"{prefix}/{name}").upload_from_filename(str(f))
+            sent += 1
+    now = {x.name: x.size for x in bucket.list_blobs(prefix=prefix + "/")}
+    bad = [n for n, f in items if now.get(f"{prefix}/{n}") != f.stat().st_size]
+    return {"folder": f"gs://{bucket.name}/{prefix}/", "files": len(items), "uploaded_now": sent, "mismatch": bad,
+            "bytes": sum(f.stat().st_size for _, f in items), "names": [n for n, _ in items]}
+
+
 def shapefile(gpkg) -> Path:
     """The delivery layer once more as a shapefile in EPSG:4326 (``shp/<same name>.shp`` beside the GeoPackage), for
     readers who want that format (user, 19 Nov 2026). Shapefile column names stop at 10 letters, so ``sowing_date``
@@ -1109,7 +1145,10 @@ def prepare_fields(src, out=None, name: str | None = None) -> tuple[Path, dict]:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("step", choices=["curves", "sheet", "stage", "score", "deliver", "prepare"])
+    p.add_argument("step", choices=["curves", "sheet", "stage", "score", "deliver", "prepare", "handover"])
+    p.add_argument("--layer", help="handover: the delivery GeoPackage to send")
+    p.add_argument("--dest", help="handover: folder name under the project's base folder in the bucket")
+    p.add_argument("--since", help="handover: first image date to include (YYYY-MM-DD)")
     p.add_argument("--src", help="prepare: the hand-edited field layer")
     p.add_argument("--out", help="prepare: the cleaned layer to write")
     p.add_argument("--readings", help="score: csv with field, read_date")
@@ -1128,6 +1167,8 @@ def main(argv=None) -> int:
         out, rep = prepare_fields(a.src, a.out)
         print(out)
         print(json.dumps(rep, indent=1))
+    elif a.step == "handover":
+        print(json.dumps(handover(a.aoi, a.layer, a.dest, a.since, a.age_day), indent=1))
     elif a.step == "deliver":
         print(deliver(a.aoi, None if a.name == "sheet_1" else a.name, age_day=a.age_day))
     elif a.step == "score":
