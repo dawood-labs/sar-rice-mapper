@@ -330,6 +330,42 @@ def _rescan_deliver_one(aoi: int) -> tuple[int, dict | str]:
         return aoi, f"FAILED {type(e).__name__}: {e}"
 
 
+def boundaries_to_delivery(aois, folder: str) -> dict:
+    """Each AOI's boundary polygon (with the sender's attributes, ``aoi_id`` and ``area_ac``) as
+    ``<folder>/b3_aoi<N>/b3_aoi<N>_boundary.gpkg`` in the bucket, plus all of them together as
+    ``<folder>/aoi_boundaries.gpkg``. Why: the QC team opens one AOI folder at a time and needs the AOI outline beside
+    the field layers; the re-scan package held none. Existing objects are not touched; sizes are checked."""
+    import geopandas as gpd
+
+    from . import rice_map_delivery as rd
+
+    b = gpd.read_file(boundaries())
+    ids = [f"b3_aoi{a - 1000}" for a in aois]
+    b = b[b["aoi_id"].isin(ids)]
+    if len(b) != len(ids):
+        raise RuntimeError(f"boundaries found for {sorted(b['aoi_id'])}, asked {ids}")
+    out = OUT_DIR / "boundaries" / folder
+    out.mkdir(parents=True, exist_ok=True)
+    items = []
+    for i in ids:
+        f = out / f"{i}_boundary.gpkg"
+        b[b["aoi_id"] == i].to_file(f, driver="GPKG", layer=f"{i}_boundary")
+        items.append((f"{i}/{f.name}", f))
+    f = out / "aoi_boundaries.gpkg"
+    b.to_file(f, driver="GPKG", layer="aoi_boundaries")
+    items.append((f.name, f))
+    bucket, base = rd._bucket(aois[0], None)
+    prefix = f"{base}/{folder}"
+    for name, f in items:
+        blob = bucket.blob(f"{prefix}/{name}")
+        if not blob.exists():
+            blob.upload_from_filename(str(f))
+    now = {x.name: x.size for x in bucket.list_blobs(prefix=prefix + "/") if "boundar" in x.name}
+    bad = [n for n, f in items if now.get(f"{prefix}/{n}") != f.stat().st_size]
+    return {"folder": f"gs://{bucket.name}/{prefix}/", "files": [n for n, _ in items], "mismatch": bad,
+            "acres": dict(zip(b["aoi_id"], b["area_ac"]))}
+
+
 def rescan_deliver(aois, backup: str) -> dict:
     """The QC package of a re-scan: the AOI's new map is frozen (``curve_rules.lock``) and packaged like the first
     delivery (package, too-young, trees cut, upload) into the folder named by ``SAR_DELIVERY_NAME``, so the earlier
@@ -510,7 +546,9 @@ def main(argv=None) -> int:
     p.add_argument("--aois", type=int, nargs="*", help="only these internal AOI ids (e.g. 1246)")
     p.add_argument("--end", help="radar-to-map-date: season end (exclusive), e.g. tomorrow for every pass to today")
     p.add_argument("step", choices=["prepare", "upload", "split", "setup", "radar", "s2", "inputs", "map",
-                                      "delineation", "radar-to-map-date", "fields", "deliver", "boundaries", "extend-direct", "rescan-inputs", "rescan-deliver"])
+                                      "delineation", "radar-to-map-date", "fields", "deliver", "boundaries", "extend-direct", "rescan-inputs", "rescan-deliver",
+                                      "boundaries-to-delivery"])
+    p.add_argument("--folder", help="boundaries-to-delivery: the delivery folder in the bucket")
     p.add_argument("--backup", help="rescan-deliver: folder with the copies of the earlier frozen maps")
     a = p.parse_args(argv)
     if a.step == "prepare":
@@ -527,6 +565,8 @@ def main(argv=None) -> int:
         s2()
     elif a.step == "rescan-deliver":
         print(json.dumps(rescan_deliver(a.aois, a.backup), indent=1, default=str))
+    elif a.step == "boundaries-to-delivery":
+        print(json.dumps(boundaries_to_delivery(a.aois, a.folder), indent=1, default=str))
     elif a.step == "rescan-inputs":
         print("\n".join(rescan_inputs(a.aois)))
     elif a.step == "extend-direct":
