@@ -120,7 +120,7 @@ def test_carry_over_keeps_reviewed_rows_and_updates_only_the_status():
     assert out.loc["a", ["status", "sowing_median", "harvest_to", "age_median"]].tolist() == ["harvested", "2026-07-03",
                                                                                            "2026-11-05", 125.0]
     assert out.loc["b", ["status", "sowing_median", "harvest_to", "source"]].tolist() == ["harvested", "2026-07-15",
-                                                                                         "2026-11-27", "user decision"]
+                                                                                         "2026-11-27", "rule"]
     assert out.loc["b", "age_median"] == 135.0  # 15 July -> 27 November
     assert out.loc["c", ["status", "sowing_median"]].tolist() == ["standing", "2026-07-31"]
     assert out.loc["c", "age_median"] == 122.0  # 31 July -> 30 November
