@@ -125,3 +125,29 @@ def test_carry_over_keeps_reviewed_rows_and_updates_only_the_status():
     assert out.loc["c", ["status", "sowing_median"]].tolist() == ["standing", "2026-07-31"]
     assert out.loc["c", "age_median"] == 122.0  # 31 July -> 30 November
     assert out.loc["d", "note"].startswith("review: standing on 2026-11-15")
+
+
+def test_still_green_reads_the_sign_of_green_minus_red(tmp_path):
+    """A ripening field (green band above red) is green, straw / stubble (red above green) is not; unclear pixels
+    are left out."""
+    import numpy as np
+    import pandas as pd
+    import rasterio
+    from rasterio.transform import from_origin
+
+    d = tmp_path / "aoi9"
+    d.mkdir()
+    g = np.array([[600, 600, 400, 400]], "uint16")
+    r = np.array([[450, 450, 520, 9000]], "uint16")
+    with rasterio.open(d / "aoi9_2026-12_S2_2026-12-07.tif", "w", driver="GTiff", height=1, width=4, count=2,
+                       dtype="uint16", crs="EPSG:32633", transform=from_origin(500000, 5000000, 10, 10)) as dst:
+        dst.write(g, 1)
+        dst.write(r, 2)
+        dst.set_band_description(1, "B3")
+        dst.set_band_description(2, "B4")
+    days = [pd.Timestamp("2026-12-07")]
+    clear = np.array([[True, True, True, False]])
+    cs._BANDS.clear()
+    assert cs.still_green(9, days, [0, 1], clear, days, folder=str(tmp_path)) > 0
+    assert cs.still_green(9, days, [2, 3], clear, days, folder=str(tmp_path)) < 0
+    assert np.isnan(cs.still_green(9, [pd.Timestamp("2026-12-01")], [0], clear, days, folder=str(tmp_path)))

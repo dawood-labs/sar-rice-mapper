@@ -686,13 +686,14 @@ def planting(tracks, green_day: float, wet_from: float = -np.inf, previous: bool
 
 
 def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY, previous=None,
-          previous_day: str | None = None) -> Path:
+          previous_day: str | None = None, green_guard: bool = False) -> Path:
     """:func:`pixel_stage` for every pixel of every QC'd field; writes ``pixel_stage.parquet`` (one row per pixel) and
     ``field_stage.csv`` (per field, from its interior pixels: status by majority, share harvested, median sowing date
     and its spread, harvest window).
 
     ``previous`` + ``previous_day`` = an UPDATE of a layer that was already reviewed and delivered (user, 2 Dec 2026:
-    the same fields again on the newest clear image): see :func:`carry_over`."""
+    the same fields again on the newest clear image): see :func:`carry_over`. ``green_guard``: see
+    :func:`still_green` (off by default so that the earlier, delivered tables can be reproduced)."""
     from . import ndvi_5day as nd
     from . import radar_water as rw
     from .. import config as cm
@@ -754,6 +755,17 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
         vals = np.array([np.nanmedian(np.where(o[i, inner], n[i, inner], np.nan)) for i in keep])
         good = np.isfinite(vals)
         field_cut[fid] = field_status(nday[keep][good], vals[good])
+        if green_guard and field_cut[fid]["status"] == "harvested":
+            gr = still_green(aoi, [pd.Timestamp(x) for x in np.asarray(dates)[keep][good][-LAST_VIEWS:]], inner, o, dates)
+            field_cut[fid]["greenness"] = gr
+            if not np.isfinite(gr):
+                print(f"green guard: no image found for the last views of {fid}, the level test stands", flush=True)
+            if gr > 0:
+                # the median of the last views decides, like the level test (one hazy view must not decide); when the
+                # newest view alone is no longer green the field is ripe-yellow or freshly cut: said in the note
+                last = still_green(aoi, [pd.Timestamp(np.asarray(dates)[keep][good][-1])], inner, o, dates)
+                field_cut[fid].update(status="standing", harvest_from=np.nan, harvest_to=np.nan, kept_green=True,
+                                      barely_green=not last > 0)
         if field_cut[fid]["status"] in ("harvested", "standing"):
             # planting from the FIELD's own radar curve too (user, 19 Nov 2026: field level, not pixels; field 473:
             # its pixels spread over 8-20 August, the field curve is deepest on 31 July)
@@ -844,6 +856,8 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
             # no pixel with a planting date = no empty-then-green cycle after the wet peak: green all through (fields
             # 517 / 518 / 521, which the user found not to be rice) -> flagged for review, not guessed
             "note": ("" if len(s) else "no planting signal: check, may not be rice")
+            or ("review: barely green on the newest image (ripe or just cut)" if fc.get("barely_green") else "")
+            or ("review: below the cut level but still green (ripening)" if fc.get("kept_green") else "")
             or ("review: close to the cut level" if abs(fc["drop_share"] - CUT_SHARE) <= CUT_SHARE * 0.4 else ""),
             "transplanted_pct": round(100 * g["method"].str.startswith("transplanted").mean(), 0),
             "age_median": float((end - sow).days) if sow is not None else np.nan,
@@ -886,6 +900,46 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
     return d / "field_stage.csv"
 
 
+_BANDS = {}
+
+
+def still_green(aoi: int, days, inner, clear, all_dates, folder: str = "data/s2_dates_masks") -> float:
+    """Is a field whose NDVI fell below the cut level still GREEN to the eye? Returns the median, over the given
+    views, of the field's (green - red) / (green + red) reflectance (median of its clear interior pixels per view);
+    above 0 = green light is reflected more than red = a living canopy, at or below 0 = straw, stubble or soil.
+
+    Why (9 Dec 2026, the update to 7 December): at 130-145 days the crop ripens and its NDVI slides 0.15-0.3 of its
+    rise below the canopy with no cut at all, and thin haze on the December images lowered it further (evergreen
+    trees read 0.03-0.14 lower); the level test alone called about half of the still-green fields harvested. A cut
+    field is not green: its red reflectance exceeds its green one. The sign of the difference is used, not a tuned
+    level, and haze, which adds to both bands, does not flip it."""
+    import rasterio
+
+    all_dates = pd.DatetimeIndex(all_dates)
+    vals = []
+    for day in days:
+        key = (aoi, pd.Timestamp(day).strftime("%Y-%m-%d"))
+        if key not in _BANDS:
+            f = sorted(Path(folder, f"aoi{aoi}").glob(f"*_S2_{key[1]}.tif"))
+            if not f:
+                _BANDS[key] = None
+            else:
+                with rasterio.open(f[0]) as src:
+                    names = list(src.descriptions)
+                    g = src.read(names.index("B3") + 1).astype(float).ravel()
+                    r = src.read(names.index("B4") + 1).astype(float).ravel()
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    _BANDS[key] = (g - r) / (g + r)
+        b = _BANDS[key]
+        if b is None:
+            continue
+        i = int(np.flatnonzero(all_dates == pd.Timestamp(day))[0])
+        v = np.where(clear[i, inner], b[inner], np.nan)
+        if np.isfinite(v).any():
+            vals.append(float(np.nanmedian(v)))
+    return float(np.median(vals)) if vals else float("nan")
+
+
 def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, before_day: str, age_day: str) -> pd.DataFrame:
     """An update of an earlier, reviewed field table (``before``, map date ``before_day``) to a newer image
     (``age_day``): only what the new images can change is changed.
@@ -898,6 +952,9 @@ def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, befo
       Its age runs to ``age_day`` while it stands, to the harvest date once cut.
     * A standing field the rule now dates as cut on or before ``before_day`` contradicts the reviewed layer: it is
       kept as the rule reads it but noted for a look.
+
+    A single-field decision in ``overrides.csv`` therefore does not act on a field that was standing before; a
+    correction for the new date is made after this step (a new version), not through that file.
 
     Why a separate step: re-running the planting rules on a later date shifts the area's own statistics (which
     passes are common, how long harvested crops lasted) and would silently move dates nobody asked to move."""
@@ -912,8 +969,10 @@ def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, befo
             continue
         r = rule.loc[fid]
         out.loc[fid, sow_cols] = b[sow_cols].values
-        out.loc[fid, ["source", "transplanted_pct"]] = b[["source", "transplanted_pct"]].values
         cut = r["status"] == "harvested" and pd.notna(r["harvest_to"])
+        # the planting date keeps its source; a status the rule sets today is the rule's, whoever set the earlier one
+        out.loc[fid, "source"] = "rule" if cut else b["source"]
+        out.loc[fid, "transplanted_pct"] = b["transplanted_pct"]
         out.loc[fid, "status"] = "harvested" if cut else "standing"
         out.loc[fid, ["harvest_from", "harvest_to"]] = (r["harvest_from"], r["harvest_to"]) if cut else (None, None)
         end = pd.Timestamp(r["harvest_to"]) if cut else pd.Timestamp(age_day)
@@ -1162,6 +1221,8 @@ def main(argv=None) -> int:
     p.add_argument("--age-day", default=AGE_DAY, help="stage / deliver: the map date (newest clear image)")
     p.add_argument("--previous", help="stage: field_stage csv of the earlier, reviewed run to update (see carry_over)")
     p.add_argument("--previous-day", help="stage: the map date of --previous")
+    p.add_argument("--green-guard", action="store_true", help="stage: a field below the cut level that is still green "
+                   "in the image stays standing (see still_green)")
     a = p.parse_args(argv)
     if a.step == "prepare":
         out, rep = prepare_fields(a.src, a.out)
@@ -1178,7 +1239,7 @@ def main(argv=None) -> int:
         print(f"{len(d)} fields with a date: within 10 days {int((d <= 10).sum())}, within 16 days {int((d <= 16).sum())}, "
               f"median |diff| {d.median():.0f} d; no date {int(t['diff_days'].isna().sum())}")
     elif a.step == "stage":
-        print(stage(a.aoi, a.qc, a.run, a.age_day, a.previous, a.previous_day))
+        print(stage(a.aoi, a.qc, a.run, a.age_day, a.previous, a.previous_day, a.green_guard))
     elif a.step == "curves":
         print(curves(a.aoi, a.qc, a.run))
     else:
