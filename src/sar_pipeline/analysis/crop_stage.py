@@ -1026,7 +1026,8 @@ def month_week(day, back_days: int = 0) -> str | None:
 DROP_COLUMNS = ("sub_class", "origin", "review")
 
 
-def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS, age_day: str = AGE_DAY) -> Path:
+def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS, age_day: str = AGE_DAY,
+            dates_until: str | None = None) -> Path:
     """The QC'd field layer with the stage columns added, everything else exactly as it was (user, 19 Nov 2026).
 
     * ``status``: ``standing`` or ``harvested``;
@@ -1037,6 +1038,10 @@ def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS, age_day: str =
       clear image before it and this one);
     * ``sow_week`` / ``harv_week``: the week of the month the event falls in, counted :data:`WEEK_BACK_DAYS` before
       the image date (:func:`month_week`).
+
+    ``dates_until`` (user, 17 Dec 2026): an update gives no harvest date to fields cut after this day (the map date of
+    the layer the client already holds). Harvest dates the client already has stay; a field cut since then is only
+    said to be ``harvested`` (no date, week or age), because the user wants the age of standing fields only.
 
     The QC file is copied and the columns are added inside the GeoPackage (SQLite ``ALTER TABLE`` / ``UPDATE``), so
     every geometry and every existing attribute stays byte for byte the same; rows are matched by their order in the
@@ -1071,6 +1076,8 @@ def deliver(aoi: int, name: str | None = None, drop=DROP_COLUMNS, age_day: str =
             standing = r["status"] == "standing"
             # from the delivered date itself, so date and age always agree (the pixel-age median can differ by a pass)
             hd = None if standing or pd.isna(r["harvest_to"]) else str(r["harvest_to"])
+            if hd and dates_until and pd.Timestamp(hd) > pd.Timestamp(dates_until):
+                hd = None
             age = (pd.Timestamp(age_day if standing else hd) - pd.Timestamp(r["sowing_median"])).days \
                 if standing or hd else None
             con.execute(f'UPDATE "{table}" SET status = ?, sowing_date = ?, sow_week = ?, crop_age = ?, harvest_date = ?, '
@@ -1202,9 +1209,62 @@ def prepare_fields(src, out=None, name: str | None = None) -> tuple[Path, dict]:
     return out, rep
 
 
+def recent_curves(aoi: int, fields, start: str, marks=(), name: str = "recent_curves", qc_file=None) -> Path:
+    """One small panel per field: the field's own NDVI curve (median of its interior pixels on the dates where enough
+    of them are clear, exactly the curve :func:`stage` tests) from ``start`` on, with a dashed line on every date in
+    ``marks``.
+
+    Why: when two reports disagree about the day a field was cut (17 Dec 2026: ten fields standing in the 7 Dec report
+    were dated 2 Dec by the rule ten days later), the person who decides must see the curve itself, not a table."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from . import ndvi_5day as nd
+    from .. import config as cm
+    from ..newest_imagery import season_config
+    from .mask_experiment import VARIANTS
+
+    d = out_dir(aoi)
+    qc_file = qc_file or json.loads((d / "inputs.json").read_text())["qc"]
+    gd = json.loads((cm.grid_dir(season_config(aoi)) / "grid_def.json").read_text())
+    pix, _ = field_pixels(qc_file, gd)
+    dates, ndvi, _w, _l, ok, _s, _loc = nd.read_dates(aoi, **VARIANTS[VARIANT])
+    dates = pd.DatetimeIndex(dates)
+    n, o = ndvi.reshape(len(dates), -1), ok.reshape(len(dates), -1).astype(bool)
+    if not fields or not start:
+        raise ValueError("recent_curves needs the field ids and a start date")
+    fields = [f for f in (resolve_field(aoi, f) for f in fields) if len(pix[f])]  # no pixels = no curve, as in stage
+    cols = min(5, len(fields))
+    rows = -(-len(fields) // cols)
+    fig, axes = plt.subplots(rows, cols, figsize=(3.4 * cols, 2.8 * rows), sharex=True, sharey=True, squeeze=False)
+    for ax, fid in zip(axes.ravel(), fields):
+        pp = pix[fid]
+        inner = [p for p in pp if int(p) in _INTERIOR] or list(pp)
+        keep = np.flatnonzero((o[:, inner].mean(axis=1) >= MIN_CLEAR_SHARE) & (dates >= pd.Timestamp(start)))
+        vals = np.array([np.nanmedian(np.where(o[i, inner], n[i, inner], np.nan)) for i in keep])
+        ax.plot(dates[keep], vals, "-o", color="#1B5E20", ms=4)
+        for m in marks:
+            ax.axvline(pd.Timestamp(m), color="#C62828", ls="--", lw=1)
+        ax.set_title(fid.split("_p")[-1].lstrip("0") or fid, fontsize=11)
+        ax.grid(alpha=0.3)
+        ax.tick_params(axis="x", rotation=60, labelsize=8)
+    for ax in axes.ravel()[len(fields):]:
+        ax.axis("off")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("NDVI")
+    fig.suptitle(f"Field NDVI since {start}; dashed = {', '.join(marks)}", fontsize=12)
+    fig.tight_layout()
+    out = d / f"{name}.png"
+    fig.savefig(out, dpi=110)
+    plt.close(fig)
+    return out
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("step", choices=["curves", "sheet", "stage", "score", "deliver", "prepare", "handover"])
+    p.add_argument("step", choices=["curves", "sheet", "stage", "score", "deliver", "prepare", "handover", "recent-curves"])
+    p.add_argument("--start", help="recent-curves: first date to draw")
+    p.add_argument("--marks", nargs="*", default=[], help="recent-curves: dates to mark with a dashed line")
     p.add_argument("--layer", help="handover: the delivery GeoPackage to send")
     p.add_argument("--dest", help="handover: folder name under the project's base folder in the bucket")
     p.add_argument("--since", help="handover: first image date to include (YYYY-MM-DD)")
@@ -1220,6 +1280,7 @@ def main(argv=None) -> int:
     p.add_argument("--name", default="sheet_1", help="sheet: sheet name; deliver: file name of the layer")
     p.add_argument("--age-day", default=AGE_DAY, help="stage / deliver: the map date (newest clear image)")
     p.add_argument("--previous", help="stage: field_stage csv of the earlier, reviewed run to update (see carry_over)")
+    p.add_argument("--dates-until", help="deliver: no harvest date for fields cut after this day (see deliver)")
     p.add_argument("--previous-day", help="stage: the map date of --previous")
     p.add_argument("--green-guard", action="store_true", help="stage: a field below the cut level that is still green "
                    "in the image stays standing (see still_green)")
@@ -1231,7 +1292,7 @@ def main(argv=None) -> int:
     elif a.step == "handover":
         print(json.dumps(handover(a.aoi, a.layer, a.dest, a.since, a.age_day), indent=1))
     elif a.step == "deliver":
-        print(deliver(a.aoi, None if a.name == "sheet_1" else a.name, age_day=a.age_day))
+        print(deliver(a.aoi, None if a.name == "sheet_1" else a.name, age_day=a.age_day, dates_until=a.dates_until))
     elif a.step == "score":
         t = score(a.aoi, a.readings)
         print(t.to_string(index=False))
@@ -1240,6 +1301,8 @@ def main(argv=None) -> int:
               f"median |diff| {d.median():.0f} d; no date {int(t['diff_days'].isna().sum())}")
     elif a.step == "stage":
         print(stage(a.aoi, a.qc, a.run, a.age_day, a.previous, a.previous_day, a.green_guard))
+    elif a.step == "recent-curves":
+        print(recent_curves(a.aoi, a.fields, a.start, a.marks, "recent_curves" if a.name == "sheet_1" else a.name))
     elif a.step == "curves":
         print(curves(a.aoi, a.qc, a.run))
     else:
