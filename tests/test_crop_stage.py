@@ -151,3 +151,10 @@ def test_still_green_reads_the_sign_of_green_minus_red(tmp_path):
     assert cs.still_green(9, days, [0, 1], clear, days, folder=str(tmp_path)) > 0
     assert cs.still_green(9, days, [2, 3], clear, days, folder=str(tmp_path)) < 0
     assert np.isnan(cs.still_green(9, [pd.Timestamp("2026-12-01")], [0], clear, days, folder=str(tmp_path)))
+
+
+def test_largest_fall_dates_the_cut_after_the_reviewed_day():
+    # a hazy dip before the reviewed day is ignored; the steepest step after it is the cut
+    dates = ["2026-11-30", "2026-12-02", "2026-12-07", "2026-12-10", "2026-12-12", "2026-12-15"]
+    assert cs.largest_fall(dates, [0.70, 0.50, 0.55, 0.50, 0.35, 0.32], "2026-12-07") == ("2026-12-10", "2026-12-12")
+    assert cs.largest_fall(dates, [0.70, 0.50, 0.55, 0.50, 0.35, 0.32], "2026-12-15") is None

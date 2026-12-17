@@ -745,7 +745,7 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
     # par hi karo"): median of its interior pixels (all pixels when it has none) on the dates where enough of them are
     # clear, the same curve the notebook plots; one harvest test on that curve instead of a vote of noisy pixels
     # (field 107: three of six interior pixels said cut, the tie kept it standing)
-    field_cut = {}
+    field_cut, field_curve = {}, {}
     for fid, pp in pix.items():
         if not len(pp):
             continue
@@ -755,6 +755,7 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
         vals = np.array([np.nanmedian(np.where(o[i, inner], n[i, inner], np.nan)) for i in keep])
         good = np.isfinite(vals)
         field_cut[fid] = field_status(nday[keep][good], vals[good])
+        field_curve[fid] = (nday[keep][good], vals[good])
         if green_guard and field_cut[fid]["status"] == "harvested":
             gr = still_green(aoi, [pd.Timestamp(x) for x in np.asarray(dates)[keep][good][-LAST_VIEWS:]], inner, o, dates)
             field_cut[fid]["greenness"] = gr
@@ -895,7 +896,8 @@ def stage(aoi: int, qc_file=None, run: str | None = None, age_day: str = AGE_DAY
             f.loc[m, "source"] = "assistant reading" if r.why.startswith("assistant") else "user decision"
             f.loc[m, "note"] = r.why
     if previous is not None:
-        f = carry_over(f, rule, pd.read_csv(previous), previous_day or AGE_DAY, age_day)
+        f = carry_over(f, rule, pd.read_csv(previous), previous_day or AGE_DAY, age_day,
+                       {k: ([(t0 + pd.Timedelta(days=float(x))).date() for x in dd], vv) for k, (dd, vv) in field_curve.items()})
     f.to_csv(d / "field_stage.csv", index=False)
     return d / "field_stage.csv"
 
@@ -940,7 +942,8 @@ def still_green(aoi: int, days, inner, clear, all_dates, folder: str = "data/s2_
     return float(np.median(vals)) if vals else float("nan")
 
 
-def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, before_day: str, age_day: str) -> pd.DataFrame:
+def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, before_day: str, age_day: str,
+               curves: dict | None = None) -> pd.DataFrame:
     """An update of an earlier, reviewed field table (``before``, map date ``before_day``) to a newer image
     (``age_day``): only what the new images can change is changed.
 
@@ -951,7 +954,10 @@ def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, befo
       before the single-field decisions: a "standing" decision made for the earlier date says nothing about now).
       Its age runs to ``age_day`` while it stands, to the harvest date once cut.
     * A standing field the rule now dates as cut on or before ``before_day`` contradicts the reviewed layer: it is
-      kept as the rule reads it but noted for a look.
+      kept as the rule reads it but noted for a look. With ``curves`` (``field_id`` -> (dates, NDVI) of the field's
+      own curve) it is dated instead on the view after ``before_day`` that fell most against the view before it
+      (user, 17 Dec 2026: "the date where we clearly see it cut compared with the previous image"; ten fields
+      standing on 7 Dec had been dated 2 Dec, a hazy view that the next views took back).
 
     A single-field decision in ``overrides.csv`` therefore does not act on a field that was standing before; a
     correction for the new date is made after this step (a new version), not through that file.
@@ -981,8 +987,25 @@ def carry_over(now: pd.DataFrame, rule: pd.DataFrame, before: pd.DataFrame, befo
         note = "" if pd.isna(r["note"]) else r["note"]
         if cut and pd.Timestamp(r["harvest_to"]) <= pd.Timestamp(before_day):
             note = f"review: standing on {before_day}, the rule now dates the cut earlier"
+            fall = largest_fall(*curves[fid], before_day) if curves and fid in curves else None
+            if fall:
+                out.loc[fid, ["harvest_from", "harvest_to"]] = [str(fall[0]), str(fall[1])]
+                out.loc[fid, "age_median"] = float((pd.Timestamp(fall[1]) - pd.Timestamp(sow)).days) if pd.notna(sow) else np.nan
+                note = f"standing on {before_day}; cut dated on the largest fall after it"
         out.loc[fid, "note"] = note
     return out.reset_index()
+
+
+def largest_fall(dates, vals, after: str):
+    """(view before, view) of the steepest NDVI fall between two neighbouring views, among views later than ``after``;
+    None when there is no such pair. Why: the first image that shows a field cut is the one where it lost most
+    against the image before it; no level is involved, only the field's own steps."""
+    dates, vals = list(dates), np.asarray(vals, float)
+    late = [i for i in range(1, len(dates)) if pd.Timestamp(dates[i]) > pd.Timestamp(after)]
+    if not late:
+        return None
+    i = max(late, key=lambda k: vals[k - 1] - vals[k])
+    return dates[i - 1], dates[i]
 
 
 def score(aoi: int, readings_csv) -> pd.DataFrame:
