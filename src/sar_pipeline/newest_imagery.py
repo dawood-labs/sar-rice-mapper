@@ -638,6 +638,43 @@ def deliver_new_dates(fetch: dict[str, list[str]], season_key: str = "monsoon202
     return rows
 
 
+def clear_on_date(date: str, aoi_folder: str = "data/aoi", threshold: float = CLEAR_CDF) -> pd.DataFrame:
+    """Every AOI on ONE Sentinel-2 date: the share of the AOI the pass covers (``seen_pct``) and the share that Cloud
+    Score+ calls clear (``clear_pct``, of the whole AOI), with ``clear_ac``. One Earth Engine request for all AOIs,
+    no pixel is downloaded.
+
+    Why (user, 31 Dec 2026): before a status update is run on a pass, the question is "with the cloud taken out, how
+    many areas can this image really serve?"; asking AOI by AOI (:func:`clear_since`) takes minutes for 241 AOIs."""
+    import ee
+    import geopandas as gpd
+
+    from .analysis.rice_map_delivery import bucket_name
+    from .optical_export import CLOUD_SCORE_COLLECTION, aoi_geojson_2d
+
+    files = sorted(p for p in Path(aoi_folder).glob("aoi_*.gpkg") if p.stem.split("_")[1].isdigit())
+    feats, acres = [], {}
+    for p in files:
+        g = gpd.read_file(p)
+        key = int(p.stem.split("_")[1])
+        acres[key] = float(g.to_crs(g.estimate_utm_crs()).area.sum() / 4046.8564224)
+        feats.append(ee.Feature(ee.Geometry(aoi_geojson_2d(g)), {"aoi": key}))
+    day = ee.Date(date)
+    cs = ee.ImageCollection(CLOUD_SCORE_COLLECTION).filterDate(day, day.advance(1, "day")).select("cs_cdf")
+    if cs.size().getInfo() == 0:
+        raise ValueError(f"no Cloud Score+ image on {date} yet")
+    m = cs.mosaic()
+    img = m.gte(threshold).unmask(0).rename("clear").addBands(m.mask().unmask(0).gt(0).rename("seen"))
+    got = img.reduceRegions(ee.FeatureCollection(feats), ee.Reducer.mean(), 30).select(["aoi", "clear", "seen"], None, False)
+    rows = [f["properties"] for f in got.getInfo()["features"]]
+    t = pd.DataFrame(rows)
+    t["aoi_id"] = [bucket_name(int(a)) for a in t["aoi"]]
+    t["area_ac"] = [round(acres[int(a)], 3) for a in t["aoi"]]
+    t["seen_pct"] = (100 * t["seen"].fillna(0)).round(1)
+    t["clear_pct"] = (100 * t["clear"].fillna(0)).round(1)
+    t["clear_ac"] = (t["area_ac"] * t["clear_pct"] / 100).round(3)
+    return t[["aoi", "aoi_id", "area_ac", "seen_pct", "clear_pct", "clear_ac"]].sort_values("aoi").reset_index(drop=True)
+
+
 def pass_calendar(outline, start: str, end: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Which Sentinel-2 passes crossed an outline (any vector file, e.g. all AOIs dissolved) between ``start`` and
     ``end``, and when each orbit comes next. Metadata only: no pixel is read.
@@ -758,7 +795,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m sar_pipeline.newest_imagery", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("step", choices=["check", "compare-radar", "compare-series", "inputs", "describe", "fetch-clear",
-                                     "deliver-clear", "clear-since", "best-clear", "passes"])
+                                     "deliver-clear", "clear-since", "best-clear", "passes", "clear-on"])
     p.add_argument("--outline", help="passes: vector file with the areas (see pass_calendar)")
     p.add_argument("--dest", help="best-clear: GCS folder under the base for the chosen images (none: only the table)")
     p.add_argument("--start", default="2026-09-01", help="clear-since: first date to list")
@@ -805,6 +842,19 @@ def main(argv=None) -> int:
         return 0
     if args.step not in ("clear-since", "best-clear") or not args.report:
         auth.init_ee(season_config(args.aois[0], args.season))
+    if args.step == "clear-on":
+        for d in args.dates:
+            t = clear_on_date(d)
+            if args.out:
+                out = Path(args.out).with_name(f"{Path(args.out).stem}_{d}.csv")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                t.to_csv(out, index=False)
+            seen = t[t["seen_pct"] > 0]
+            print(d, "AOIs under the pass:", len(seen), f"{seen['area_ac'].sum():,.0f} ac; clear {seen['clear_ac'].sum():,.0f} ac")
+            for cut in (95, 80, 50):
+                k = seen[seen["clear_pct"] >= cut]
+                print(f"  clear >= {cut} %: {len(k)} AOIs, {k['area_ac'].sum():,.0f} ac")
+        return 0
     if args.step == "passes":
         passes, orbits = pass_calendar(args.outline, args.start, args.end)
         print(passes.to_string(index=False))
