@@ -638,6 +638,118 @@ def deliver_new_dates(fetch: dict[str, list[str]], season_key: str = "monsoon202
     return rows
 
 
+def pass_calendar(outline, start: str, end: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Which Sentinel-2 passes crossed an outline (any vector file, e.g. all AOIs dissolved) between ``start`` and
+    ``end``, and when each orbit comes next. Metadata only: no pixel is read.
+
+    Why: before a status update is promised for a date, one must know which days the satellite really flew over the
+    areas and which days it will fly next. An area is seen only by the orbits whose swath covers it, so the table is
+    per relative orbit: its pass dates, the acres of the outline inside its swath, the tile cloud % of each pass, and
+    the next expected dates (last pass + the orbit's own repeat, read from its pass dates, not assumed).
+
+    Returns (passes, orbits): ``passes`` = one row per orbit and date (``acres`` under the swath, ``cloud_pct_min`` /
+    ``cloud_pct_median`` of the tiles, ``satellite``); ``orbits`` = one row per orbit (``last``, ``repeat_days``,
+    ``next_1``, ``next_2``, ``acres``)."""
+    import ee
+    import geopandas as gpd
+    from shapely.geometry import shape
+    from shapely.ops import unary_union
+
+    from .optical_export import S2_COLLECTION
+
+    g = gpd.read_file(outline).to_crs(4326)
+    parts = g.explode(index_parts=False).reset_index(drop=True)
+    acres = parts.to_crs(parts.estimate_utm_crs()).area / 4046.8564224
+    pts = parts.representative_point()
+    box = ee.Geometry.Rectangle([float(v) for v in g.total_bounds])
+    col = ee.ImageCollection(S2_COLLECTION).filterBounds(box).filterDate(start, end)
+    feats = ee.FeatureCollection(col.map(lambda i: ee.Feature(i.geometry(), {
+        "t": i.get("system:time_start"), "orbit": i.get("SENSING_ORBIT_NUMBER"), "tile": i.get("MGRS_TILE"),
+        "sat": i.get("SPACECRAFT_NAME"), "cloud": i.get("CLOUDY_PIXEL_PERCENTAGE")}))).getInfo()["features"]
+    rows = []
+    for f in feats:
+        pr = f["properties"]
+        rows.append({"date": pd.Timestamp(pr["t"], unit="ms").strftime("%Y-%m-%d"), "orbit": int(pr["orbit"]),
+                     "satellite": pr["sat"], "cloud": float(pr["cloud"]), "geom": shape(f["geometry"])})
+    t = pd.DataFrame(rows)
+    out = []
+    if not len(t):
+        raise ValueError(f"no Sentinel-2 scene over the outline between {start} and {end}")
+    # only tiles that hold at least one area count (the search box also returns tiles between the areas)
+    t = t[[bool(pts.within(gm).any()) for gm in t["geom"]]]
+    for (orbit, date), grp in t.groupby(["orbit", "date"]):
+        swath = unary_union(list(grp["geom"]))
+        inside = pts.within(swath).to_numpy()  # a whole area counts in or out by one inside point
+        if inside.any():
+            out.append({"orbit": orbit, "date": date, "satellite": "+".join(sorted(set(grp["satellite"]))),
+                        "areas": int(inside.sum()), "acres": round(float(acres[inside].sum()), 1),
+                        "cloud_pct_min": round(grp["cloud"].min(), 1), "cloud_pct_median": round(grp["cloud"].median(), 1)})
+    passes = pd.DataFrame(out).sort_values(["date", "orbit"]).reset_index(drop=True)
+    orbits = []
+    stop = pd.Timestamp(end) - pd.Timedelta(days=1)  # predictions start after the last day searched
+    for orbit, grp in passes.groupby("orbit"):
+        # each satellite repeats an orbit on its own cycle; a satellite seen once in the window (an extra,
+        # off-cycle pass) gives no cycle and is left out, so it cannot shift the expected dates
+        nxt, rep = [], []
+        for _sat, sg in grp.groupby("satellite"):
+            d = pd.to_datetime(sg["date"]).sort_values()
+            gap = d.diff().dt.days.dropna()
+            if not len(gap):
+                continue
+            step = int(gap.median())
+            rep.append(step)
+            day = d.iloc[-1] + pd.Timedelta(days=step)
+            while day <= stop:
+                day += pd.Timedelta(days=step)
+            nxt += [day, day + pd.Timedelta(days=step)]
+        nxt = sorted(set(nxt))[:2] + [pd.NaT, pd.NaT]
+        last = grp.sort_values("date").iloc[-1]
+        orbits.append({"orbit": orbit, "acres": last["acres"], "passes": len(grp), "last": last["date"],
+                       "repeat_days": "/".join(map(str, sorted(set(rep)))),
+                       "next_1": nxt[0].strftime("%Y-%m-%d") if pd.notna(nxt[0]) else "",
+                       "next_2": nxt[1].strftime("%Y-%m-%d") if pd.notna(nxt[1]) else ""})
+    return passes, pd.DataFrame(orbits)
+
+
+def plot_pass_calendar(passes: pd.DataFrame, orbits: pd.DataFrame, out, today: str | None = None) -> Path:
+    """The pass calendar as one picture: a row per orbit, a dot per pass (colour = median tile cloud %), hollow dots
+    for the next expected passes, a line on ``today``. Why: dates per orbit are read at a glance, a table is not."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(11, 1.2 + 1.1 * len(orbits)))
+    ys = {o: i for i, o in enumerate(orbits["orbit"])}
+    d = pd.to_datetime(passes["date"])
+    sc = ax.scatter(d, passes["orbit"].map(ys), c=passes["cloud_pct_median"], cmap="RdYlGn_r", vmin=0, vmax=60, s=260,
+                    edgecolor="k", zorder=3)
+    for x, y in zip(d, passes["orbit"].map(ys)):
+        ax.annotate(x.strftime("%d %b"), (x, y), xytext=(0, 14), textcoords="offset points", ha="center", fontsize=9)
+    for r in orbits.itertuples():
+        for n in (r.next_1, r.next_2):
+            if not n:
+                continue
+            x = pd.Timestamp(n)
+            ax.scatter([x], [ys[r.orbit]], s=260, facecolor="none", edgecolor="#0D47A1", lw=2, ls="--", zorder=3)
+            ax.annotate(x.strftime("%d %b"), (x, ys[r.orbit]), xytext=(0, 14), textcoords="offset points", ha="center",
+                        fontsize=9, color="#0D47A1")
+    if today:
+        ax.axvline(pd.Timestamp(today), color="k", ls=":")
+        ax.annotate("today", (pd.Timestamp(today), len(ys) - 0.45), ha="center", fontsize=9)
+    ax.set_yticks(list(ys.values()))
+    ax.set_yticklabels([f"orbit {r.orbit}\n{r.acres:,.0f} ac" for r in orbits.itertuples()])
+    ax.set_ylim(-0.6, len(ys) - 0.3)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+    ax.grid(axis="x", alpha=0.3)
+    fig.colorbar(sc, ax=ax, label="tile cloud % (median)", pad=0.01)
+    ax.set_title("Sentinel-2 passes over the areas (filled) and the next expected passes (dashed)")
+    fig.tight_layout()
+    fig.savefig(out, dpi=110)
+    plt.close(fig)
+    return Path(out)
+
+
 def main(argv=None) -> int:
     import argparse
 
@@ -646,7 +758,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m sar_pipeline.newest_imagery", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("step", choices=["check", "compare-radar", "compare-series", "inputs", "describe", "fetch-clear",
-                                     "deliver-clear", "clear-since", "best-clear"])
+                                     "deliver-clear", "clear-since", "best-clear", "passes"])
+    p.add_argument("--outline", help="passes: vector file with the areas (see pass_calendar)")
     p.add_argument("--dest", help="best-clear: GCS folder under the base for the chosen images (none: only the table)")
     p.add_argument("--start", default="2026-09-01", help="clear-since: first date to list")
     p.add_argument("--own-mask", action="store_true", help="clear-since: also our own mask's clear share (local files)")
@@ -692,6 +805,16 @@ def main(argv=None) -> int:
         return 0
     if args.step not in ("clear-since", "best-clear") or not args.report:
         auth.init_ee(season_config(args.aois[0], args.season))
+    if args.step == "passes":
+        passes, orbits = pass_calendar(args.outline, args.start, args.end)
+        print(passes.to_string(index=False))
+        print(orbits.to_string(index=False))
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            passes.to_csv(args.out, index=False)
+            orbits.to_csv(Path(args.out).with_name(Path(args.out).stem + "_orbits.csv"), index=False)
+            print(plot_pass_calendar(passes, orbits, Path(args.out).with_suffix(".png"), pd.Timestamp.now("UTC").strftime("%Y-%m-%d")))
+        return 0
     if args.step == "best-clear":
         from concurrent.futures import ThreadPoolExecutor
 
