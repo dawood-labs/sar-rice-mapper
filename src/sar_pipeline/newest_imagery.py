@@ -686,6 +686,59 @@ def clear_on_date(date: str, aoi_folder: str = "data/aoi", threshold: float = CL
     return t[["aoi", "aoi_id", "area_ac", "seen_pct", "clear_pct", "clear_ac"]].sort_values("aoi").reset_index(drop=True)
 
 
+SCL_COLOURS = ["000000", "ff0000", "2f2f2f", "643200", "00a000", "ffe65a", "0000ff", "808080", "c0c0c0", "ffffff",
+               "64c8ff", "ff96ff"]  # SCL classes 0-11; 3 = shadow (brown), 8-9 = cloud (grey, white), 10 = cirrus (light blue)
+
+
+def look_on_date(aois, date: str, out, size: int = 512) -> Path:
+    """One row per AOI on one Sentinel-2 date: true colour, the image's SCL classes and the Cloud Score+ value side by
+    side, straight from Earth Engine as small pictures (nothing is exported or kept).
+
+    Why (1 Jan 2027): the SCL band and Cloud Score+ disagreed on 41 areas of one pass (SCL: almost no clear pixel;
+    Cloud Score+: fully clear). Only the picture tells which test is right for that pass."""
+    import io
+
+    import ee
+    import geopandas as gpd
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import requests
+    from PIL import Image
+
+    from . import optical_export as oe
+
+    day = ee.Date(date)
+    s2 = ee.ImageCollection(oe.S2_COLLECTION).filterDate(day, day.advance(1, "day")).mosaic()
+    cs = ee.ImageCollection(oe.CLOUD_SCORE_COLLECTION).filterDate(day, day.advance(1, "day")).select("cs_cdf").mosaic()
+    fig, axes = plt.subplots(len(aois), 3, figsize=(12, 4 * len(aois)), squeeze=False)
+    for row, a in zip(axes, aois):
+        cfg = season_config(int(a))
+        g = gpd.read_file(config_mod.aoi_path(cfg)).to_crs(4326)
+        x0, y0, x1, y1 = g.total_bounds
+        pad = 0.15 * max(x1 - x0, y1 - y0)
+        box = ee.Geometry.Rectangle([x0 - pad, y0 - pad, x1 + pad, y1 + pad])
+        line = ee.Image().byte().paint(ee.FeatureCollection([ee.Feature(ee.Geometry(oe.aoi_geojson_2d(g)))]), 1, 2) \
+            .visualize(palette=["ffff00"])
+        views = [("true colour", s2.visualize(bands=["B4", "B3", "B2"], min=0, max=3000)),
+                 ("SCL (green/yellow/blue = clear; white, grey, light blue, brown = cloud, cirrus, shadow)",
+                  s2.select("SCL").visualize(min=0, max=11, palette=SCL_COLOURS)),
+                 ("Cloud Score+ (dark = cloud, white = clear)", cs.visualize(min=0, max=1))]
+        for ax, (title, im) in zip(row, views):
+            url = im.blend(line).getThumbURL({"region": box, "dimensions": size, "format": "png"})
+            got = requests.get(url, timeout=120)
+            if not got.ok:
+                raise RuntimeError(got.text[:300])
+            ax.imshow(Image.open(io.BytesIO(got.content)))
+            ax.set_title(f"{cfg['aoi']['key']}  {date}\n{title}", fontsize=8)
+            ax.axis("off")
+    fig.tight_layout()
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=90)
+    plt.close(fig)
+    return Path(out)
+
+
 def pass_calendar(outline, start: str, end: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Which Sentinel-2 passes crossed an outline (any vector file, e.g. all AOIs dissolved) between ``start`` and
     ``end``, and when each orbit comes next. Metadata only: no pixel is read.
@@ -806,7 +859,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m sar_pipeline.newest_imagery", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("step", choices=["check", "compare-radar", "compare-series", "inputs", "describe", "fetch-clear",
-                                     "deliver-clear", "clear-since", "best-clear", "passes", "clear-on"])
+                                     "deliver-clear", "clear-since", "best-clear", "passes", "clear-on", "look"])
     p.add_argument("--outline", help="passes: vector file with the areas (see pass_calendar)")
     p.add_argument("--source", default="cs", choices=["cs", "scl"], help="clear-on: Cloud Score+ or the image's own SCL band")
     p.add_argument("--dest", help="best-clear: GCS folder under the base for the chosen images (none: only the table)")
@@ -854,6 +907,10 @@ def main(argv=None) -> int:
         return 0
     if args.step not in ("clear-since", "best-clear") or not args.report:
         auth.init_ee(season_config(args.aois[0], args.season))
+    if args.step == "look":
+        for d in args.dates:
+            print(look_on_date(args.aois, d, Path(args.out).with_name(f"{Path(args.out).stem}_{d}.png")))
+        return 0
     if args.step == "clear-on":
         best = None
         for d in args.dates:
