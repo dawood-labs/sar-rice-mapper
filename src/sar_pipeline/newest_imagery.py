@@ -667,6 +667,9 @@ def clear_on_date(date: str, aoi_folder: str = "data/aoi", threshold: float = CL
     got = img.reduceRegions(ee.FeatureCollection(feats), ee.Reducer.mean(), 30).select(["aoi", "clear", "seen"], None, False)
     rows = [f["properties"] for f in got.getInfo()["features"]]
     t = pd.DataFrame(rows)
+    if not (t["seen"].fillna(0) > 0).any():
+        # the collection is filled tile by tile: the day can exist elsewhere while our tiles are still missing
+        raise ValueError(f"Cloud Score+ has no image over the AOIs on {date} yet")
     t["aoi_id"] = [bucket_name(int(a)) for a in t["aoi"]]
     t["area_ac"] = [round(acres[int(a)], 3) for a in t["aoi"]]
     t["seen_pct"] = (100 * t["seen"].fillna(0)).round(1)
