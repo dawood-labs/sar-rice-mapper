@@ -638,13 +638,17 @@ def deliver_new_dates(fetch: dict[str, list[str]], season_key: str = "monsoon202
     return rows
 
 
-def clear_on_date(date: str, aoi_folder: str = "data/aoi", threshold: float = CLEAR_CDF) -> pd.DataFrame:
+def clear_on_date(date: str, aoi_folder: str = "data/aoi", threshold: float = CLEAR_CDF, source: str = "cs") -> pd.DataFrame:
     """Every AOI on ONE Sentinel-2 date: the share of the AOI the pass covers (``seen_pct``) and the share that Cloud
     Score+ calls clear (``clear_pct``, of the whole AOI), with ``clear_ac``. One Earth Engine request for all AOIs,
     no pixel is downloaded.
 
     Why (user, 31 Dec 2026): before a status update is run on a pass, the question is "with the cloud taken out, how
-    many areas can this image really serve?"; asking AOI by AOI (:func:`clear_since`) takes minutes for 241 AOIs."""
+    many areas can this image really serve?"; asking AOI by AOI (:func:`clear_since`) takes minutes for 241 AOIs.
+
+    ``source="scl"`` (user, 1 Jan 2027): Cloud Score+ arrives hours after the image; the image's own scene
+    classification band is there at once. Clear = SCL classes 2, 4, 5, 6, 7, 11 (dark, vegetation, bare, water,
+    unclassified, snow); not clear = no data, saturated, cloud shadow, clouds and cirrus (0, 1, 3, 8, 9, 10)."""
     import ee
     import geopandas as gpd
 
@@ -659,17 +663,21 @@ def clear_on_date(date: str, aoi_folder: str = "data/aoi", threshold: float = CL
         acres[key] = float(g.to_crs(g.estimate_utm_crs()).area.sum() / 4046.8564224)
         feats.append(ee.Feature(ee.Geometry(aoi_geojson_2d(g)), {"aoi": key}))
     day = ee.Date(date)
-    cs = ee.ImageCollection(CLOUD_SCORE_COLLECTION).filterDate(day, day.advance(1, "day")).select("cs_cdf")
-    if cs.size().getInfo() == 0:
-        raise ValueError(f"no Cloud Score+ image on {date} yet")
-    m = cs.mosaic()
-    img = m.gte(threshold).unmask(0).rename("clear").addBands(m.mask().unmask(0).gt(0).rename("seen"))
+    if source == "scl":
+        from .optical_export import S2_COLLECTION
+
+        m = ee.ImageCollection(S2_COLLECTION).filterDate(day, day.advance(1, "day")).select("SCL").mosaic()
+        clear = m.remap([2, 4, 5, 6, 7, 11], [1, 1, 1, 1, 1, 1], 0)
+    else:
+        m = ee.ImageCollection(CLOUD_SCORE_COLLECTION).filterDate(day, day.advance(1, "day")).select("cs_cdf").mosaic()
+        clear = m.gte(threshold)
+    img = clear.unmask(0).rename("clear").addBands(m.mask().unmask(0).gt(0).rename("seen"))
     got = img.reduceRegions(ee.FeatureCollection(feats), ee.Reducer.mean(), 30).select(["aoi", "clear", "seen"], None, False)
     rows = [f["properties"] for f in got.getInfo()["features"]]
     t = pd.DataFrame(rows)
     if not (t["seen"].fillna(0) > 0).any():
         # the collection is filled tile by tile: the day can exist elsewhere while our tiles are still missing
-        raise ValueError(f"Cloud Score+ has no image over the AOIs on {date} yet")
+        raise ValueError(f"no {source} image over the AOIs on {date} yet")
     t["aoi_id"] = [bucket_name(int(a)) for a in t["aoi"]]
     t["area_ac"] = [round(acres[int(a)], 3) for a in t["aoi"]]
     t["seen_pct"] = (100 * t["seen"].fillna(0)).round(1)
@@ -800,6 +808,7 @@ def main(argv=None) -> int:
     p.add_argument("step", choices=["check", "compare-radar", "compare-series", "inputs", "describe", "fetch-clear",
                                      "deliver-clear", "clear-since", "best-clear", "passes", "clear-on"])
     p.add_argument("--outline", help="passes: vector file with the areas (see pass_calendar)")
+    p.add_argument("--source", default="cs", choices=["cs", "scl"], help="clear-on: Cloud Score+ or the image's own SCL band")
     p.add_argument("--dest", help="best-clear: GCS folder under the base for the chosen images (none: only the table)")
     p.add_argument("--start", default="2026-09-01", help="clear-since: first date to list")
     p.add_argument("--own-mask", action="store_true", help="clear-since: also our own mask's clear share (local files)")
@@ -846,10 +855,13 @@ def main(argv=None) -> int:
     if args.step not in ("clear-since", "best-clear") or not args.report:
         auth.init_ee(season_config(args.aois[0], args.season))
     if args.step == "clear-on":
+        best = None
         for d in args.dates:
-            t = clear_on_date(d)
+            t = clear_on_date(d, source=args.source)
+            c = t.set_index("aoi_id")["clear_pct"]
+            best = c if best is None else pd.concat([best, c], axis=1).max(axis=1)
             if args.out:
-                out = Path(args.out).with_name(f"{Path(args.out).stem}_{d}.csv")
+                out = Path(args.out).with_name(f"{Path(args.out).stem}_{args.source}_{d}.csv")
                 out.parent.mkdir(parents=True, exist_ok=True)
                 t.to_csv(out, index=False)
             seen = t[t["seen_pct"] > 0]
@@ -857,6 +869,13 @@ def main(argv=None) -> int:
             for cut in (95, 80, 50):
                 k = seen[seen["clear_pct"] >= cut]
                 print(f"  clear >= {cut} %: {len(k)} AOIs, {k['area_ac'].sum():,.0f} ac")
+        if len(args.dates) > 1:
+            # the best of the dates per AOI: can these images together serve every area?
+            ac = t.set_index("aoi_id")["area_ac"]
+            for cut in (95, 80):
+                print(f"best of {len(args.dates)} dates, clear >= {cut} %: {int((best >= cut).sum())} of {len(best)} AOIs, "
+                      f"{ac[best >= cut].sum():,.0f} ac")
+            print("below 95 % on every date:", best[best < 95].round(1).to_dict())
         return 0
     if args.step == "passes":
         passes, orbits = pass_calendar(args.outline, args.start, args.end)
